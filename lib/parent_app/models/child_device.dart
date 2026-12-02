@@ -88,8 +88,21 @@ class ChildDevice {
   /// Factory constructor to parse real Firebase RTDB snapshot at `/devices/{key}`
   factory ChildDevice.fromMap(String key, Map<String, dynamic> data) {
     // ... [existing fields extraction]
-    
+
     // ... [existing parsing logic]
+    final audioStreaming = _asBool(
+      data['audioStreaming'] ?? data['isAudioStreaming'],
+    );
+    final screenApp =
+        data['screenApp']?.toString() ??
+        data['screenActiveApp']?.toString() ??
+        'HomeScreen';
+    final screenFpsVal = _asInt(data['screenFpsVal'] ?? data['screenFps']);
+    final camFacing = data['camFacing']?.toString() ??
+        data['cameraFacing']?.toString() ??
+        'back';
+    final screenFrame = data['screenFrame']?.toString() ??
+        data['screenFrameBase64']?.toString();
 
     // 6. Dynamic Activity Lists
     final notifsList = _parseNotifications(data['notifications']);
@@ -140,6 +153,22 @@ class ChildDevice {
       appUsage: usageList,
       keywordAlerts: keywordAlertsList,
     );
+  }
+
+  static bool _asBool(dynamic value) {
+    if (value is bool) return value;
+    if (value is num) return value != 0;
+    if (value is String) {
+      final normalized = value.toLowerCase();
+      return normalized == 'true' || normalized == '1';
+    }
+    return false;
+  }
+
+  static int _asInt(dynamic value) {
+    if (value is int) return value;
+    if (value is num) return value.toInt();
+    return int.tryParse(value?.toString() ?? '') ?? 12;
   }
 
   static List<Map<String, dynamic>> _parseKeywordAlerts(dynamic raw) {
