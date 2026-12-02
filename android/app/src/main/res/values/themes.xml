@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Base application theme. -->
+    <style name="Theme.KidGuard" parent="Theme.Material3.Light.NoActionBar">
+        <!-- Customize your theme here. -->
+        <item name="colorPrimary">@android:color/holo_blue_dark</item>
+        <item name="colorSecondary">@android:color/holo_green_dark</item>
+        <item name="android:windowBackground">@android:color/white</item>
+    </style>
+
+    <style name="LaunchTheme" parent="Theme.KidGuard">
+        <item name="android:windowBackground">@drawable/launch_background</item>
+    </style>
+
+    <style name="NormalTheme" parent="Theme.KidGuard">
+        <item name="android:windowBackground">@android:color/white</item>
+    </style>
+</resources>
