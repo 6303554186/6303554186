@@ -138,11 +138,16 @@ class ChildDevice {
       longitude: lng,
       accuracy: acc,
       speed: spd,
-      address: addr,
-      locationTimestamp: locTimestamp,
-      hasValidGps: validGps,
-      isScreenMirroring: screenSharing,
-      isCameraStreaming: camStreaming,
+      address: data['addr']?.toString() ?? data['address']?.toString() ?? '',
+      locationTimestamp: _asInt(
+        data['locTimestamp'] ?? data['locationTimestamp'],
+      ),
+      hasValidGps:
+          data['validGps'] == true || data['hasValidGps'] == true,
+      isScreenMirroring:
+          data['screenSharing'] == true || data['isScreenMirroring'] == true,
+      isCameraStreaming:
+          data['camStreaming'] == true || data['isCameraStreaming'] == true,
       isAudioStreaming: audioStreaming,
       screenActiveApp: screenApp,
       screenFps: screenFpsVal,
