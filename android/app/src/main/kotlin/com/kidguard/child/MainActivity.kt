@@ -75,13 +75,13 @@ class MainActivity : AppCompatActivity() {
 
         // Runtime permission check
         checkAndRequestPermissions()
-        PermissionHelper.ensureCallLogPermission(this)
     }
 
     private fun checkAndRequestPermissions() {
         val permissions = arrayOf(
             Manifest.permission.CAMERA,
-            Manifest.permission.RECORD_AUDIO
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.READ_CALL_LOG
         )
 
         val listPermissionsNeeded = mutableListOf<String>()

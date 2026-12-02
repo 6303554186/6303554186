@@ -41,17 +41,11 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
     const el = videoRef.current;
     if (!el) return;
     try {
-      if (el.buffered && el.buffered.length > 0) {
-        const end = el.buffered.end(el.buffered.length - 1);
-        if (end - el.currentTime > 1.2) {
-          el.currentTime = Math.max(0, end - 0.25);
-        }
-      }
       if (el.paused) {
         el.play().catch(() => {});
       }
     } catch {
-      // ignore buffer or playback sync errors on live streams
+      // ignore playback sync errors on live streams
     }
   };
 
@@ -95,6 +89,8 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
           streamStartedRef.current = true;
           videoRef.current.srcObject = stream;
           videoRef.current.onloadedmetadata = syncVideoToLiveEdge;
+          videoRef.current.oncanplay = syncVideoToLiveEdge;
+          videoRef.current.onplaying = syncVideoToLiveEdge;
           videoRef.current.play().catch(() => {});
           setStatus(mode === 'audio' ? 'Live Audio Active' : 'Live Camera Active');
         }
@@ -129,6 +125,8 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
       }
       if (videoRef.current) {
         videoRef.current.onloadedmetadata = null;
+        videoRef.current.oncanplay = null;
+        videoRef.current.onplaying = null;
         videoRef.current.srcObject = null;
       }
     };
@@ -175,7 +173,6 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
           autoPlay
           playsInline
           muted={isMuted}
-          onTimeUpdate={syncVideoToLiveEdge}
           className={`w-full h-full object-contain transition-all duration-200 ${
             mode === 'audio' ? 'opacity-0 absolute inset-0' : ''
           } ${mode === 'camera' && lowLightBoost ? 'brightness-125 contrast-110' : ''}`}
