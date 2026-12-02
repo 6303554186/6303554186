@@ -87,9 +87,97 @@ class ChildDevice {
 
   /// Factory constructor to parse real Firebase RTDB snapshot at `/devices/{key}`
   factory ChildDevice.fromMap(String key, Map<String, dynamic> data) {
-    // ... [existing fields extraction]
+    final telemetry = _asMap(data['telemetry']);
+    final battery = _asMap(telemetry['battery']);
+    final presence = _asMap(data['presence']);
+    final location = _asMap(data['location']);
 
-    // ... [existing parsing logic]
+    final level = _asInt(
+      battery['level'] ??
+          battery['batteryLevel'] ??
+          telemetry['batteryLevel'] ??
+          data['batteryLevel'],
+      fallback: 100,
+    );
+    final charging = _asBool(
+      battery['isCharging'] ??
+          telemetry['isCharging'] ??
+          data['isCharging'],
+    );
+    final state = battery['state'] ??
+        battery['batteryState'] ??
+        telemetry['batteryState'] ??
+        data['batteryState'];
+    final voltage = _asDouble(
+      battery['voltage'] ?? battery['batteryVoltage'] ?? data['batteryVoltage'],
+      fallback: 4.1,
+    );
+    final temperature = _asDouble(
+      battery['temperature'] ?? battery['batteryTemp'] ?? data['batteryTemp'],
+      fallback: 28.0,
+    );
+    final health =
+        battery['health'] ?? battery['batteryHealth'] ?? data['batteryHealth'];
+    final powerSave = _asBool(
+      battery['powerSaveMode'] ??
+          battery['isInPowerSaveMode'] ??
+          telemetry['powerSaveMode'] ??
+          data['powerSaveMode'],
+    );
+    final batteryUpdatedAt = _asNullableInt(
+      battery['updatedAt'] ??
+          battery['timestamp'] ??
+          telemetry['updatedAt'] ??
+          data['batteryUpdatedAt'],
+    );
+
+    final latitude = _asDouble(
+      location['latitude'] ??
+          location['lat'] ??
+          data['latitude'] ??
+          data['lat'],
+    );
+    final longitude = _asDouble(
+      location['longitude'] ??
+          location['lng'] ??
+          data['longitude'] ??
+          data['lng'],
+    );
+    final accuracy = _asDouble(
+      location['accuracy'] ??
+          location['acc'] ??
+          data['accuracy'] ??
+          data['acc'],
+    );
+    final speed = _asDouble(
+      location['speed'] ?? location['spd'] ?? data['speed'] ?? data['spd'],
+    );
+    final address =
+        location['address']?.toString() ??
+        location['addr']?.toString() ??
+        data['address']?.toString() ??
+        data['addr']?.toString() ??
+        '';
+    final locationTimestamp = _asNullableInt(
+      location['timestamp'] ??
+          location['locTimestamp'] ??
+          location['locationTimestamp'] ??
+          data['locTimestamp'] ??
+          data['locationTimestamp'],
+    );
+    final validGps = location['validGps'] ??
+        location['hasValidGps'] ??
+        data['validGps'] ??
+        data['hasValidGps'];
+
+    final online = _asBool(
+      presence['online'] ?? data['online'],
+      fallback: true,
+    );
+    final lastSeen = _asNullableInt(presence['lastSeen'] ?? data['lastSeen']);
+    final heartbeatAt = _asNullableInt(
+      presence['heartbeatAt'] ?? data['heartbeatAt'],
+    );
     final audioStreaming = _asBool(
       data['audioStreaming'] ?? data['isAudioStreaming'],
     );
@@ -97,7 +185,10 @@ class ChildDevice {
         data['screenApp']?.toString() ??
         data['screenActiveApp']?.toString() ??
         'HomeScreen';
-    final screenFpsVal = _asInt(data['screenFpsVal'] ?? data['screenFps']);
+    final screenFpsVal = _asInt(
+      data['screenFpsVal'] ?? data['screenFps'],
+      fallback: 12,
+    );
     final camFacing = data['camFacing']?.toString() ??
         data['cameraFacing']?.toString() ??
         'back';
@@ -124,30 +215,31 @@ class ChildDevice {
       platform: data['platform']?.toString() ?? 'android',
       status: data['status']?.toString() ?? 'paired',
       isOnline: online,
-      lastSeen: lastSeenMs,
-      heartbeatAt: heartbeatMs,
+      lastSeen: lastSeen,
+      heartbeatAt: heartbeatAt,
       batteryLevel: level >= 0 ? level : 0,
       isCharging: charging,
-      batteryState: stateStr,
+      batteryState: state?.toString() ?? 'unknown',
       batteryVoltage: voltage,
-      batteryTemp: temp,
-      batteryHealth: health,
+      batteryTemp: temperature,
+      batteryHealth: health?.toString() ?? 'Good (Li-ion)',
       powerSaveMode: powerSave,
-      batteryUpdatedAt: batUpdated,
-      latitude: lat,
-      longitude: lng,
-      accuracy: acc,
-      speed: spd,
-      address: data['addr']?.toString() ?? data['address']?.toString() ?? '',
-      locationTimestamp: _asInt(
-        data['locTimestamp'] ?? data['locationTimestamp'],
+      batteryUpdatedAt: batteryUpdatedAt,
+      latitude: latitude,
+      longitude: longitude,
+      accuracy: accuracy,
+      speed: speed,
+      address: address,
+      locationTimestamp: locationTimestamp,
+      hasValidGps: validGps == null
+          ? latitude != 0.0 || longitude != 0.0
+          : _asBool(validGps),
+      isScreenMirroring: _asBool(
+        data['screenSharing'] ?? data['isScreenMirroring'],
       ),
-      hasValidGps:
-          data['validGps'] == true || data['hasValidGps'] == true,
-      isScreenMirroring:
-          data['screenSharing'] == true || data['isScreenMirroring'] == true,
-      isCameraStreaming:
-          data['camStreaming'] == true || data['isCameraStreaming'] == true,
+      isCameraStreaming: _asBool(
+        data['camStreaming'] ?? data['isCameraStreaming'],
+      ),
       isAudioStreaming: audioStreaming,
       screenActiveApp: screenApp,
       screenFps: screenFpsVal,
@@ -160,20 +252,38 @@ class ChildDevice {
     );
   }
 
-  static bool _asBool(dynamic value) {
+  static Map<String, dynamic> _asMap(dynamic value) {
+    if (value is Map<String, dynamic>) return value;
+    if (value is Map) return Map<String, dynamic>.from(value);
+    return const {};
+  }
+
+  static bool _asBool(dynamic value, {bool fallback = false}) {
     if (value is bool) return value;
     if (value is num) return value != 0;
     if (value is String) {
       final normalized = value.toLowerCase();
-      return normalized == 'true' || normalized == '1';
+      if (normalized == 'true' || normalized == '1') return true;
+      if (normalized == 'false' || normalized == '0') return false;
     }
-    return false;
+    return fallback;
   }
 
-  static int _asInt(dynamic value) {
+  static int _asInt(dynamic value, {required int fallback}) {
     if (value is int) return value;
     if (value is num) return value.toInt();
-    return int.tryParse(value?.toString() ?? '') ?? 12;
+    return int.tryParse(value?.toString() ?? '') ?? fallback;
+  }
+
+  static int? _asNullableInt(dynamic value) {
+    if (value is int) return value;
+    if (value is num) return value.toInt();
+    return int.tryParse(value?.toString() ?? '');
+  }
+
+  static double _asDouble(dynamic value, {double fallback = 0.0}) {
+    if (value is num) return value.toDouble();
+    return double.tryParse(value?.toString() ?? '') ?? fallback;
   }
 
   static List<Map<String, dynamic>> _parseKeywordAlerts(dynamic raw) {
