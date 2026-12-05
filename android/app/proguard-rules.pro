@@ -1,57 +1,21 @@
-# ProGuard & R8 Optimization and Keep Rules for KidGuard Child App
-# Android 14 (API 34) & Flutter Native Plugins
+# Add project specific ProGuard rules here.
+# You can control the set of applied configuration files using the
+# proguardFiles setting in build.gradle.
+#
+# For more details, see
+#   http://developer.android.com/guide/developing/tools/proguard.html
 
-# Flutter Framework Keep Rules
--keep class io.flutter.app.** { *; }
--keep class io.flutter.plugin.**  { *; }
--keep class io.flutter.util.**  { *; }
--keep class io.flutter.view.**  { *; }
--keep class io.flutter.** { *; }
--keep class io.flutter.plugins.** { *; }
+# If your project uses WebView with JS, uncomment the following
+# and specify the fully qualified class name to the JavaScript interface
+# class:
+#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
+#   public *;
+#}
 
-# Flutter Embedder v2
--keep class * implements io.flutter.embedding.engine.plugins.FlutterPlugin { *; }
--keep class * implements io.flutter.embedding.engine.plugins.activity.ActivityAware { *; }
--keep class * implements io.flutter.embedding.engine.plugins.service.ServiceAware { *; }
+# Uncomment this to preserve the line number information for
+# debugging stack traces.
+#-keepattributes SourceFile,LineNumberTable
 
-# Native Foreground Services
--keep class com.kidguard.child.services.** { *; }
--keep class com.kidguard.child.MainActivity { *; }
-
-# Battery Plus Plugin
--keep class dev.fluttercommunity.plus.battery.** { *; }
-
-# Geolocator Android Plugin
--keep class com.baseflow.geolocator.** { *; }
--keep class com.google.android.gms.location.** { *; }
--keep class com.google.android.gms.tasks.** { *; }
-
-# Google & Firebase Services
--keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
--keep class com.google.firebase.** { *; }
--keep class com.google.android.gms.** { *; }
--dontwarn com.google.firebase.**
--dontwarn com.google.android.gms.**
-
-# WebRTC & MediaProjection Streaming
--keep class org.webrtc.** { *; }
--keep class com.cloudwebrtc.webrtc.** { *; }
--dontwarn org.webrtc.**
--dontwarn com.cloudwebrtc.webrtc.**
--keep class android.media.projection.** { *; }
-
-# Flutter Foreground Task & Wakelock
--keep class com.pravera.flutter_foreground_task.** { *; }
--keep class dev.fluttercommunity.plus.wakelock.** { *; }
-
-# Kotlin Coroutines & Serialization
--keepclassmembers class * {
-    @com.google.gson.annotations.SerializedName <fields>;
-}
--keepnames class kotlinx.coroutines.** { *; }
--dontwarn kotlinx.coroutines.**
-
-# Keep Native Methods & JNI
--keepclasseswithmembernames class * {
-    native <methods>;
-}
+# If you keep the line number information, uncomment this to
+# hide the original source file name.
+#-renamesourcefileattribute SourceFile
