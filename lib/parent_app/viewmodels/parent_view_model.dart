@@ -358,7 +358,6 @@ class ParentViewModel extends ChangeNotifier {
 
     await _rtdbClient.deletePath('devices/$pairingCode');
     await _rtdbClient.deletePath('pairings/$pairingCode');
-    await _rtdbClient.deletePath('control/$pairingCode');
     
     notifyListeners();
   }

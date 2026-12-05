@@ -3,7 +3,7 @@
 ## Data Invariants
 1. A parent document can only be created by the owner (matching UID).
 2. A child device record under a parent can only be read or written by that parent.
-3. A global device registry entry (/devices/{pairingCode}) can be read by anyone for initial pairing but can only be updated if the parent UID matches the authenticated user claiming it.
+3. A device record (/devices/{pairingCode}) is accessible to its authenticated parent or child. During initial pairing, an authenticated user can read a missing device node or a code-matched record while its parent UID is unbound; child/parent UIDs can only be bound to the authenticated user and cannot later be changed.
 
 ## The "Dirty Dozen" Payloads (Red Team Test Cases)
 1. **Identity Spoofing**: Attempting to create a parent document with a UID that doesn't match `request.auth.uid`.

@@ -1,9 +1,11 @@
 {
   "rules": {
     "pending_binds": {
+      ".read": "auth != null && query.orderByChild == 'parentUid' && query.equalTo == auth.uid",
       "$code": {
-        ".read": true,
-        ".write": true
+        ".read": "auth != null && (auth.uid == data.child('parentUid').val() || (data.child('status').val() == 'pending_bind' && data.child('pairingCode').val() == $code))",
+        ".write": "auth != null && (auth.uid == data.child('parentUid').val() || (!data.exists() && auth.uid == newData.child('parentUid').val()))",
+        ".validate": "!data.child('parentUid').exists() || newData.child('parentUid').val() == data.child('parentUid').val()"
       }
     },
     "parents": {
@@ -20,33 +22,22 @@
     },
     "devices": {
       "$code": {
-        ".read": "auth != null && (auth.uid == data.child('parentUid').val() || auth.uid == data.child('childUid').val())",
-        ".write": "auth != null && (auth.uid == data.child('parentUid').val() || auth.uid == data.child('childUid').val() || (data.child('parentUid').val() == null && auth.uid == newData.child('parentUid').val()) || (data.child('childUid').val() == null && auth.uid == newData.child('childUid').val()))",
-        ".validate": "((!data.child('parentUid').exists() && (newData.child('parentUid').val() == null || auth.uid == newData.child('parentUid').val())) || newData.child('parentUid').val() == data.child('parentUid').val()) && ((!data.child('childUid').exists() && (newData.child('childUid').val() == null || auth.uid == newData.child('childUid').val())) || newData.child('childUid').val() == data.child('childUid').val())"
+        ".read": "auth != null && (auth.uid == data.child('parentUid').val() || auth.uid == data.child('childUid').val() || !data.exists() || (!data.child('parentUid').exists() && data.child('pairingCode').val() == $code))",
+        ".write": "auth != null && (auth.uid == data.child('parentUid').val() || auth.uid == data.child('childUid').val() || (!data.exists() && auth.uid == newData.child('childUid').val() && newData.child('parentUid').val() == null) || (data.child('parentUid').val() == null && data.child('childUid').val() == null && data.child('pairingCode').val() == $code && auth.uid == newData.child('childUid').val()) || (!data.child('parentUid').exists() && data.child('childUid').exists() && data.child('pairingCode').val() == $code && auth.uid == newData.child('parentUid').val()))",
+        ".validate": "(!data.child('parentUid').exists() || newData.child('parentUid').val() == data.child('parentUid').val()) && (!data.child('childUid').exists() || newData.child('childUid').val() == data.child('childUid').val())"
       }
     },
     "pairings": {
       "$code": {
-        ".read": true,
-        ".write": true
-      }
-    },
-    "pairing_codes": {
-      "$deviceId": {
-        ".read": true,
-        ".write": true
+        ".read": "auth != null && auth.uid == data.child('parentUid').val()",
+        ".write": "auth != null && (auth.uid == data.child('parentUid').val() || (!data.exists() && auth.uid == newData.child('parentUid').val()))",
+        ".validate": "!data.child('parentUid').exists() || newData.child('parentUid').val() == data.child('parentUid').val()"
       }
     },
     "user_pairing_codes": {
       "$uid": {
         ".read": "auth != null && auth.uid == $uid",
         ".write": "auth != null && auth.uid == $uid"
-      }
-    },
-    "control": {
-      "$code": {
-        ".read": true,
-        ".write": true
       }
     }
   }
