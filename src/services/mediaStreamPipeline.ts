@@ -5,8 +5,8 @@ export interface MediaPipelineOptions {
   isCleanedUp: () => boolean;
   onStatusChange?: (status: string) => void;
   onError?: (err: Error) => void;
-  onStream?: (stream: MediaStream) => void;
-  onLocalStream?: (stream: MediaStream) => void;
+  onStream?: (stream: MediaStream) => void | Promise<void>;
+  onLocalStream?: (stream: MediaStream) => void | Promise<void>;
 }
 
 export const acquireAndConfigureMediaStream = async (
@@ -90,9 +90,15 @@ export const acquireAndConfigureMediaStream = async (
 
   const streamToUse: MediaStream = localStream;
 
-  options.onLocalStream?.(streamToUse);
-  if (!options.onLocalStream) {
-    options.onStream?.(streamToUse);
+  try {
+    if (options.onLocalStream) {
+      await options.onLocalStream(streamToUse);
+    } else {
+      await options.onStream?.(streamToUse);
+    }
+  } catch (error) {
+    if (!options.existingStream) streamToUse.getTracks().forEach((track) => track.stop());
+    throw error;
   }
 
   for (const track of streamToUse.getTracks()) {

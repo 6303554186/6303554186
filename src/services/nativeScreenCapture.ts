@@ -11,9 +11,20 @@ export interface NativeScreenCaptureFrame {
   timestamp: number;
 }
 
+export interface NativeCameraServiceStatus {
+  status: 'started' | 'stop_requested' | 'task_removed' | 'error';
+}
+
 interface NativeScreenCapturePlugin {
+  requestCameraNotificationPermission(): Promise<{ granted: boolean }>;
+  startCameraService(): Promise<void>;
+  stopCameraService(): Promise<void>;
   startCapture(): Promise<{ started: boolean; status: string }>;
   stopCapture(): Promise<void>;
+  addListener(
+    eventName: 'cameraStatus',
+    listener: (event: NativeCameraServiceStatus) => void
+  ): Promise<PluginListenerHandle>;
   addListener(
     eventName: 'status',
     listener: (event: NativeScreenCaptureStatus) => void

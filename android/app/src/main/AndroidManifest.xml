@@ -118,6 +118,14 @@
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
 
+        <!-- Keeps an active WebView camera stream prioritized while the app is backgrounded. -->
+        <service
+            android:name=".service.CameraForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:stopWithTask="true"
+            android:foregroundServiceType="camera|microphone" />
+
         <!-- Real Audio Microphone Capture Service (API 34 Type: microphone) -->
         <service
             android:name=".service.AudioCaptureService"

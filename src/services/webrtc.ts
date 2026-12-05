@@ -15,9 +15,9 @@ let nextParentSessionGeneration = 0;
 
 export const peerConfiguration: RTCConfiguration = {
   iceServers: [...FALLBACK_ICE_SERVERS],
+  iceTransportPolicy: 'all',
   bundlePolicy: 'max-bundle',
   rtcpMuxPolicy: 'require',
-  iceCandidatePoolSize: 2,
 };
 
 export const fetchCombinedIceServers = async (): Promise<RTCIceServer[]> => {
@@ -61,9 +61,9 @@ export const fetchCombinedIceServers = async (): Promise<RTCIceServer[]> => {
 export const getPeerConfiguration = async (): Promise<RTCConfiguration> => {
   return {
     iceServers: await fetchCombinedIceServers(),
+    iceTransportPolicy: 'all',
     bundlePolicy: 'max-bundle',
     rtcpMuxPolicy: 'require',
-    iceCandidatePoolSize: 2,
   };
 };
 
@@ -147,8 +147,8 @@ export interface StartWebRTCOptions {
   existingStream?: MediaStream;
   cameraFacing?: 'front' | 'back' | 'user' | 'environment';
   isCancelled?: () => boolean;
-  onStream?: (stream: MediaStream) => void;
-  onLocalStream?: (stream: MediaStream) => void;
+  onStream?: (stream: MediaStream) => void | Promise<void>;
+  onLocalStream?: (stream: MediaStream) => void | Promise<void>;
   onRemoteStream?: (stream: MediaStream) => void;
   onStatusChange?: (status: string) => void;
   onError?: (err: Error) => void;
@@ -188,6 +188,9 @@ export const startWebRTC = async (
   let unsubs: (() => void)[] = [];
   let isCleanedUp = false;
   let disconnectStatusTimer: number | null = null;
+  let routeCheckTimer: number | null = null;
+  let lastReportedRoute: string | null = null;
+  let routeStatsErrorLogged = false;
 
   const cleanup = () => {
     if (isCleanedUp) return;
@@ -195,6 +198,10 @@ export const startWebRTC = async (
     if (disconnectStatusTimer !== null) {
       window.clearTimeout(disconnectStatusTimer);
       disconnectStatusTimer = null;
+    }
+    if (routeCheckTimer !== null) {
+      window.clearTimeout(routeCheckTimer);
+      routeCheckTimer = null;
     }
     unsubs.splice(0).forEach((fn) => { try { fn(); } catch {} });
     if (pc) {
@@ -260,22 +267,39 @@ export const startWebRTC = async (
     peer.oniceconnectionstatechange = () => {
       if (peer.iceConnectionState === 'connected' || peer.iceConnectionState === 'completed') {
         clearDisconnectStatusTimer();
-        window.setTimeout(async () => {
+        if (routeCheckTimer !== null) window.clearTimeout(routeCheckTimer);
+        routeCheckTimer = window.setTimeout(async () => {
+          routeCheckTimer = null;
           if (isSessionInactive() || peer.connectionState === 'closed') return;
           try {
             const stats = await peer.getStats();
-            const pair = [...stats.values()].find(
+            const reports = [...stats.values()];
+            const selectedPair = reports.find(
               (report) => report.type === 'candidate-pair' &&
-                ((report as RTCIceCandidatePairStats & { selected?: boolean }).selected ||
-                  (report as RTCIceCandidatePairStats).nominated ||
-                  (report as RTCIceCandidatePairStats).state === 'succeeded')
+                (report as RTCIceCandidatePairStats & { selected?: boolean }).selected
             ) as RTCIceCandidatePairStats | undefined;
+            const pair = selectedPair || reports.find(
+              (report) => report.type === 'candidate-pair' &&
+                (report as RTCIceCandidatePairStats).nominated &&
+                (report as RTCIceCandidatePairStats).state === 'succeeded'
+            ) as RTCIceCandidatePairStats | undefined || reports.find(
+              (report) => report.type === 'candidate-pair' &&
+                (report as RTCIceCandidatePairStats).state === 'succeeded'
+            ) as RTCIceCandidatePairStats | undefined;
+            if (!pair) return;
             const localType = pair ? stats.get(pair.localCandidateId)?.candidateType || 'unknown' : 'unknown';
             const remoteType = pair ? stats.get(pair.remoteCandidateId)?.candidateType || 'unknown' : 'unknown';
+            if (localType === 'unknown' || remoteType === 'unknown') return;
+            const route = `${localType}->${remoteType}`;
+            if (route === lastReportedRoute) return;
+            lastReportedRoute = route;
             const isRelay = localType === 'relay' || remoteType === 'relay';
-            console.log(`[KidGuard Route] ${isRelay ? 'TURN Relay' : 'P2P Direct'} (${localType} -> ${remoteType})`);
+            console.info(`[KidGuard Route] ${isRelay ? 'TURN Relay' : 'P2P Direct'} (${localType} -> ${remoteType})`);
           } catch (err) {
-            console.error('[KidGuard Route] Failed to determine connection route', err);
+            if (!routeStatsErrorLogged) {
+              routeStatsErrorLogged = true;
+              console.warn('[KidGuard Route] Failed to determine connection route', err);
+            }
           }
         }, 400);
       }
@@ -534,7 +558,7 @@ export const startParentScreenShareSession = async (
 
 export const startChildWebRTCSession = (
   pairingCode: string,
-  options: { mode?: 'camera' | 'audio'; cameraFacing?: 'front' | 'back' | 'user' | 'environment'; isCancelled?: () => boolean; onStream: (s: MediaStream) => void; onStatusChange?: (m: string) => void; onError?: (e: Error) => void; onConnectionStateChange?: (s: RTCPeerConnectionState) => void; }
+  options: { mode?: 'camera' | 'audio'; cameraFacing?: 'front' | 'back' | 'user' | 'environment'; isCancelled?: () => boolean; onStream: (s: MediaStream) => void | Promise<void>; onStatusChange?: (m: string) => void; onError?: (e: Error) => void; onConnectionStateChange?: (s: RTCPeerConnectionState) => void; }
 ) => startWebRTC(pairingCode, true, { ...options, mode: options.mode || 'camera', onLocalStream: options.onStream });
 
 export const startChildScreenShareSession = (

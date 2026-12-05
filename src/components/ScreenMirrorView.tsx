@@ -126,8 +126,10 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
     // Requirement: If no live screen stream is received within 3 seconds,
     // display fallback status: 'Waiting for child device screen stream...' with a retry connection button
     threeSecondTimerRef.current = setTimeout(() => {
-      if (!hasReceivedStreamRef.current) {
-        console.log('No live screen stream received within 3 seconds from child device. Setting fallback status.');
+      if (
+        streamSessionGenerationRef.current === sessionGeneration &&
+        !hasReceivedStreamRef.current
+      ) {
         setIsWaitingForStream(true);
         setConnectionState('waiting');
         setStatusMessage('Waiting for child device screen stream...');

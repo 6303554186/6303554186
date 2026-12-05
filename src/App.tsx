@@ -798,6 +798,11 @@ const AppContent: React.FC = () => {
   const cleanupCameraHardware = useCallback(() => {
     cameraSessionCleanupRef.current?.();
     cameraSessionCleanupRef.current = null;
+    if (Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('NativeScreenCapture')) {
+      void NativeScreenCapture.stopCameraService().catch((error: unknown) => {
+        console.error('[KidGuard] Failed to stop camera foreground service:', error);
+      });
+    }
     if (childCameraStreamRef.current) {
       childCameraStreamRef.current.getTracks().forEach((track) => track.stop());
       childCameraStreamRef.current = null;
@@ -1089,49 +1094,87 @@ const AppContent: React.FC = () => {
 
     let active = true;
     let cleanupFn: (() => void) | null = null;
+    let cameraStatusListener: { remove: () => Promise<void> } | null = null;
     cameraStartRequestedRef.current = true;
 
-    startChildWebRTCSession(pairingCode, {
-      onStream: (stream) => {
+    const isAndroidNative =
+      Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('NativeScreenCapture');
+
+    const startCameraSession = async () => {
+      if (isAndroidNative) {
+        cameraStatusListener = await NativeScreenCapture.addListener('cameraStatus', (event) => {
+          if (!active) return;
+          if (event.status === 'stop_requested' || event.status === 'task_removed') {
+            setCameraStreamActive(false);
+            setChildStreamStatus('Camera stream stopped');
+          } else if (event.status === 'error') {
+            setCameraStreamActive(false);
+            setChildStreamStatus('Unable to keep camera stream active in the background');
+            showToast('Camera foreground service failed to start');
+          }
+        });
         if (!active) {
-          stream.getTracks().forEach((track) => track.stop());
+          await cameraStatusListener.remove();
           return;
         }
-        childCameraStreamRef.current = stream;
-      },
-      onStatusChange: (status) => {
-        if (active) setChildStreamStatus(status);
-      },
-      onError: (err) => {
+
+        const permission = await NativeScreenCapture.requestCameraNotificationPermission();
         if (!active) return;
-        const friendly = err.name === 'NotAllowedError' ? 'Camera/Mic access denied' : err.message;
-        setChildStreamStatus(`Error: ${friendly}`);
-        showToast(`Camera Error: ${friendly}`);
-        setCameraStreamActive(false);
-        cleanupCameraHardware();
-      },
-      cameraFacing: cameraFacingRef.current,
-      isCancelled: () => !active,
-    })
-      .then((session: any) => {
-        if (!active) {
-          session?.cleanup?.();
-          return;
+        if (!permission.granted) {
+          throw new Error('Notification permission is required to show the active camera service.');
         }
-        cleanupFn = session?.cleanup || null;
-        cameraSessionCleanupRef.current = cleanupFn;
-        if (session?.peerConnection) {
-          cameraPeerRef.current = session.peerConnection;
-          const vSender = session.peerConnection.getSenders().find((s: RTCRtpSender) => s.track?.kind === 'video');
-          if (vSender) cameraVideoSenderRef.current = vSender;
-        }
-      })
-      .catch((err: any) => {
-        if (!active) return;
-        setChildStreamStatus(`Failed to start stream: ${err.message}`);
-        setCameraStreamActive(false);
-        cleanupCameraHardware();
+      }
+
+      const session = await startChildWebRTCSession(pairingCode, {
+        onStream: async (stream) => {
+          if (!active) {
+            stream.getTracks().forEach((track) => track.stop());
+            return;
+          }
+          childCameraStreamRef.current = stream;
+          if (isAndroidNative) {
+            await NativeScreenCapture.startCameraService();
+            if (!active) {
+              await NativeScreenCapture.stopCameraService();
+              stream.getTracks().forEach((track) => track.stop());
+            }
+          }
+        },
+        onStatusChange: (status) => {
+          if (active) setChildStreamStatus(status);
+        },
+        onError: (err) => {
+          if (!active) return;
+          const friendly = err.name === 'NotAllowedError' ? 'Camera/Mic access denied' : err.message;
+          setChildStreamStatus(`Error: ${friendly}`);
+          showToast(`Camera Error: ${friendly}`);
+          setCameraStreamActive(false);
+          cleanupCameraHardware();
+        },
+        cameraFacing: cameraFacingRef.current,
+        isCancelled: () => !active,
       });
+      if (!active) {
+        session.cleanup();
+        return;
+      }
+      cleanupFn = session.cleanup;
+      cameraSessionCleanupRef.current = cleanupFn;
+      if (session.peerConnection) {
+        cameraPeerRef.current = session.peerConnection;
+        const vSender = session.peerConnection.getSenders().find((sender) => sender.track?.kind === 'video');
+        if (vSender) cameraVideoSenderRef.current = vSender;
+      }
+    };
+
+    void startCameraSession().catch((err: unknown) => {
+      if (!active) return;
+      const message = err instanceof Error ? err.message : 'Failed to start camera stream';
+      setChildStreamStatus(`Failed to start stream: ${message}`);
+      showToast(`Camera Error: ${message}`);
+      setCameraStreamActive(false);
+      cleanupCameraHardware();
+    });
 
     return () => {
       active = false;
@@ -1139,6 +1182,10 @@ const AppContent: React.FC = () => {
       cleanupFn?.();
       if (cameraSessionCleanupRef.current === cleanupFn) {
         cameraSessionCleanupRef.current = null;
+      }
+      if (cameraStatusListener) {
+        void cameraStatusListener.remove();
+        cameraStatusListener = null;
       }
       cleanupCameraHardware();
     };

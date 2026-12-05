@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.Manifest;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import androidx.activity.result.ActivityResult;
@@ -14,9 +15,16 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
+import com.getcapacitor.PermissionState;
+import com.kidguard.app.service.CameraForegroundService;
 import com.kidguard.app.service.MediaProjectionForegroundService;
 
-@CapacitorPlugin(name = "NativeScreenCapture")
+@CapacitorPlugin(
+    name = "NativeScreenCapture",
+    permissions = { @Permission(alias = "notifications", strings = { Manifest.permission.POST_NOTIFICATIONS }) }
+)
 public class NativeScreenCapturePlugin extends Plugin {
 
     private BroadcastReceiver screenCaptureReceiver;
@@ -25,10 +33,17 @@ public class NativeScreenCapturePlugin extends Plugin {
     public void load() {
         IntentFilter filter = new IntentFilter(MediaProjectionForegroundService.ACTION_EVENT);
         filter.addAction(MediaProjectionForegroundService.ACTION_FRAME);
+        filter.addAction(CameraForegroundService.ACTION_EVENT);
         screenCaptureReceiver =
             new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
+                    if (CameraForegroundService.ACTION_EVENT.equals(intent.getAction())) {
+                        JSObject event = new JSObject();
+                        event.put("status", intent.getStringExtra(CameraForegroundService.EXTRA_STATUS));
+                        notifyListeners("cameraStatus", event);
+                        return;
+                    }
                     if (MediaProjectionForegroundService.ACTION_FRAME.equals(intent.getAction())) {
                         JSObject frame = new JSObject();
                         String jpeg = intent.getStringExtra(MediaProjectionForegroundService.EXTRA_FRAME);
@@ -50,6 +65,52 @@ public class NativeScreenCapturePlugin extends Plugin {
         } else {
             getContext().registerReceiver(screenCaptureReceiver, filter);
         }
+    }
+
+    @PluginMethod
+    public void requestCameraNotificationPermission(PluginCall call) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            JSObject result = new JSObject();
+            result.put("granted", true);
+            call.resolve(result);
+            return;
+        }
+        if (getPermissionState("notifications") == PermissionState.GRANTED) {
+            JSObject result = new JSObject();
+            result.put("granted", true);
+            call.resolve(result);
+            return;
+        }
+        requestPermissionForAlias("notifications", call, "cameraNotificationPermissionResult");
+    }
+
+    @PermissionCallback
+    private void cameraNotificationPermissionResult(PluginCall call) {
+        JSObject result = new JSObject();
+        result.put("granted", getPermissionState("notifications") == PermissionState.GRANTED);
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void startCameraService(PluginCall call) {
+        Intent serviceIntent = new Intent(getContext(), CameraForegroundService.class);
+        serviceIntent.setAction(CameraForegroundService.ACTION_START);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.startForegroundService(getContext(), serviceIntent);
+            } else {
+                getContext().startService(serviceIntent);
+            }
+            call.resolve();
+        } catch (RuntimeException error) {
+            call.reject("Unable to keep the camera stream active in the background: " + error.getMessage(), error);
+        }
+    }
+
+    @PluginMethod
+    public void stopCameraService(PluginCall call) {
+        getContext().stopService(new Intent(getContext(), CameraForegroundService.class));
+        call.resolve();
     }
 
     @PluginMethod
