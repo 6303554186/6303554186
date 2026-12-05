@@ -28,6 +28,8 @@ import {
 import {
   auth,
   database,
+  bindChildUid,
+  ensureAuthenticatedUser,
   sanitizeForRTDB,
   startHeartbeat,
   pushData,
@@ -512,20 +514,31 @@ const AppContent: React.FC = () => {
       return;
     }
 
-    const unsubscribe = onAuthStateChanged(auth, (user: any) => {
-      if (user) {
-        const sessionUser = { uid: user.uid, email: user.email || '' };
-        saveParentSession(sessionUser);
-        setCurrentUser(sessionUser);
-        setIsAuthenticated(true);
-      } else {
-        setCurrentUser(null);
-        setIsAuthenticated(false);
-      }
-      setIsAuthLoading(false);
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+    void ensureAuthenticatedUser().then(() => {
+      if (!active) return;
+      unsubscribe = onAuthStateChanged(auth, (user: any) => {
+        if (user) {
+          const sessionUser = { uid: user.uid, email: user.email || '' };
+          saveParentSession(sessionUser);
+          setCurrentUser(sessionUser);
+          setIsAuthenticated(true);
+        } else {
+          setCurrentUser(null);
+          setIsAuthenticated(false);
+        }
+        setIsAuthLoading(false);
+      });
+    }).catch((error) => {
+      console.error('Firebase authentication initialization failed:', error);
+      if (active) setIsAuthLoading(false);
     });
 
-    return () => unsubscribe();
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
   }, []);
 
   // ----------------------------------------------------
@@ -1514,27 +1527,27 @@ const AppContent: React.FC = () => {
       showToast('Please sign in first to regenerate code');
       return;
     }
+    const user = await ensureAuthenticatedUser();
+    if (user.uid !== currentUser.uid) throw new Error('Authenticated user changed before regenerating the pairing code.');
     const newCode = generatePairingCode();
     const resolvedName = detectDeviceName() || deviceModel;
-    setPairingCode(newCode);
-    showToast(`Fresh binding code generated: ${newCode}`);
-
     if (database) {
+      await bindChildUid(newCode, user.uid);
       await update(ref(database), {
         [`user_pairing_codes/${currentUser.uid}`]: newCode,
-        [`devices/${newCode}`]: {
-          deviceId: childHardwareId,
-          childId: childRecordId,
-          pairingCode: newCode,
-          deviceName: resolvedName,
-          deviceModelName: resolvedName,
-          status: 'pending',
-          online: true,
-          ts: Date.now(),
-          updatedAt: Date.now(),
-        },
-      }).catch(() => {});
+        [`devices/${newCode}/deviceId`]: childHardwareId,
+        [`devices/${newCode}/childId`]: childRecordId,
+        [`devices/${newCode}/pairingCode`]: newCode,
+        [`devices/${newCode}/deviceName`]: resolvedName,
+        [`devices/${newCode}/deviceModelName`]: resolvedName,
+        [`devices/${newCode}/status`]: 'pending',
+        [`devices/${newCode}/online`]: true,
+        [`devices/${newCode}/ts`]: Date.now(),
+        [`devices/${newCode}/updatedAt`]: Date.now(),
+      });
     }
+    setPairingCode(newCode);
+    showToast(`Fresh binding code generated: ${newCode}`);
   };
 
   const handlePairChild = async (code: string, modelName: string) => {

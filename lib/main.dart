@@ -11,6 +11,8 @@ import 'package:firebase_database/firebase_database.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Firebase.initializeApp();
+  final authService = AuthService();
+  await authService.ensureAuthenticatedUser();
   FirebaseDatabase.instanceFor(
     app: Firebase.app(),
     databaseURL: 'https://kidguard-3b499-default-rtdb.asia-southeast1.firebasedatabase.app',
@@ -39,7 +41,9 @@ class _KidGuardAppState extends State<KidGuardApp> {
   void initState() {
     super.initState();
     _childViewModel = ChildViewModel();
-    _parentViewModel = ParentViewModel();
+    final parentUid = _authService.currentUserId;
+    if (parentUid == null) throw StateError('Firebase Auth user was not established before startup.');
+    _parentViewModel = ParentViewModel(parentUid: parentUid);
     _initApp();
   }
 

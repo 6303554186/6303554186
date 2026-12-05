@@ -19,51 +19,10 @@
       }
     },
     "devices": {
-      ".read": true,
-      ".write": true,
       "$code": {
-        ".read": true,
-        ".write": true,
-        "notifications": {
-          ".read": true,
-          ".write": true
-        },
-        "alerts": {
-          ".read": true,
-          ".write": true
-        },
-        "location": {
-          ".read": true,
-          ".write": true
-        },
-        "locationHistory": {
-          ".read": true,
-          ".write": true
-        },
-        "appUsage": {
-          ".read": true,
-          ".write": true
-        },
-        "callLogs": {
-          ".read": true,
-          ".write": true
-        },
-        "screen": {
-          ".read": true,
-          ".write": true
-        },
-        "signaling": {
-          ".read": true,
-          ".write": true
-        },
-        "stream": {
-          ".read": true,
-          ".write": true
-        },
-        "screenSignaling": {
-          ".read": true,
-          ".write": true
-        }
+        ".read": "auth != null && (auth.uid == data.child('parentUid').val() || auth.uid == data.child('childUid').val())",
+        ".write": "auth != null && (auth.uid == data.child('parentUid').val() || auth.uid == data.child('childUid').val() || (data.child('parentUid').val() == null && auth.uid == newData.child('parentUid').val()) || (data.child('childUid').val() == null && auth.uid == newData.child('childUid').val()))",
+        ".validate": "((!data.child('parentUid').exists() && (newData.child('parentUid').val() == null || auth.uid == newData.child('parentUid').val())) || newData.child('parentUid').val() == data.child('parentUid').val()) && ((!data.child('childUid').exists() && (newData.child('childUid').val() == null || auth.uid == newData.child('childUid').val())) || newData.child('childUid').val() == data.child('childUid').val())"
       }
     },
     "pairings": {

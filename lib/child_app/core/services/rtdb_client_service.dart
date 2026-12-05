@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import '../../../auth/auth_service.dart';
 
 /// Standalone Firebase Realtime Database Client for Child Mobile Application
 class RtdbClientService {
@@ -12,6 +14,18 @@ class RtdbClientService {
     http.Client? httpClient,
   }) : _httpClient = httpClient ?? http.Client();
 
+  Future<Map<String, String>> _authHeaders() async {
+    final user = await AuthService().ensureAuthenticatedUser();
+    final token = await user.getIdToken();
+    if (token == null || token.isEmpty) {
+      throw StateError('Firebase Auth did not provide an ID token for RTDB access.');
+    }
+    return {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer $token',
+    };
+  }
+
   /// Updates or writes data at a specific path under Firebase RTDB
   Future<bool> updatePath(String path, Map<String, dynamic> data) async {
     try {
@@ -20,13 +34,13 @@ class RtdbClientService {
       
       final response = await _httpClient.patch(
         uri,
-        headers: {'Content-Type': 'application/json'},
+        headers: await _authHeaders(),
         body: jsonEncode(data),
       );
 
       return response.statusCode >= 200 && response.statusCode < 300;
     } catch (e) {
-      // ignore or log
+      debugPrint('RTDB authenticated update failed: $e');
       return false;
     }
   }
@@ -39,12 +53,13 @@ class RtdbClientService {
       
       final response = await _httpClient.put(
         uri,
-        headers: {'Content-Type': 'application/json'},
+        headers: await _authHeaders(),
         body: jsonEncode(data),
       );
 
       return response.statusCode >= 200 && response.statusCode < 300;
     } catch (e) {
+      debugPrint('RTDB authenticated write failed: $e');
       return false;
     }
   }
@@ -63,13 +78,14 @@ class RtdbClientService {
       }
 
       final uri = Uri.parse(urlStr);
-      final response = await _httpClient.get(uri);
+      final response = await _httpClient.get(uri, headers: await _authHeaders());
       
       if (response.statusCode >= 200 && response.statusCode < 300) {
         return jsonDecode(response.body);
       }
       return null;
     } catch (e) {
+      debugPrint('RTDB authenticated read failed: $e');
       return null;
     }
   }
@@ -80,9 +96,10 @@ class RtdbClientService {
       final cleanPath = path.startsWith('/') ? path.substring(1) : path;
       final uri = Uri.parse('$databaseUrl/$cleanPath.json');
       
-      final response = await _httpClient.delete(uri);
+      final response = await _httpClient.delete(uri, headers: await _authHeaders());
       return response.statusCode >= 200 && response.statusCode < 300;
     } catch (e) {
+      debugPrint('RTDB authenticated delete failed: $e');
       return false;
     }
   }

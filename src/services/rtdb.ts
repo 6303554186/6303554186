@@ -3,6 +3,7 @@ import {
   getAuth,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
+  signInAnonymously,
   signOut as fbSignOut,
   onAuthStateChanged,
   setPersistence,
@@ -19,6 +20,7 @@ import {
   push,
   onChildAdded,
   onDisconnect,
+  runTransaction,
 } from "firebase/database";
 import firebaseConfig from "../../firebase-applet-config.json";
 
@@ -27,8 +29,22 @@ const app = getApps().length ? getApps()[0] : initializeApp({ ...firebaseConfig,
 
 export const auth = getAuth(app);
 export const db = getDatabase(app, DB_URL);
-setPersistence(auth, browserLocalPersistence).catch(() => {});
+const persistenceReady = setPersistence(auth, browserLocalPersistence);
 export { onAuthStateChanged };
+
+let authenticationPromise: Promise<import("firebase/auth").User> | null = null;
+export const ensureAuthenticatedUser = () => {
+  if (auth.currentUser) return Promise.resolve(auth.currentUser);
+  if (!authenticationPromise) {
+    authenticationPromise = persistenceReady.then(() => auth.authStateReady()).then(async () => {
+      if (auth.currentUser) return auth.currentUser;
+      return (await signInAnonymously(auth)).user;
+    }).finally(() => {
+      authenticationPromise = null;
+    });
+  }
+  return authenticationPromise;
+};
 
 export type StreamMode = "camera" | "audio" | "screen";
 
@@ -53,26 +69,43 @@ export const claimCode = async (code: string, parentUid: string) => {
   const c = norm(code);
   const uid = (parentUid || "").trim();
   if (!c || !uid) return null;
+  const user = await ensureAuthenticatedUser();
+  if (uid !== user.uid) throw new Error("Pairing UID must match the authenticated user.");
+  const binding = await runTransaction(pathRef(c, "parentUid"), (existingUid) => {
+    if (existingUid == null || existingUid === user.uid) return user.uid;
+    return;
+  }, { applyLocally: false });
+  if (!binding.committed || binding.snapshot.val() !== user.uid) {
+    throw new Error("This device is already bound to another parent.");
+  }
   const snap = await get(pathRef(c));
-  const data = { ...(snap.val() || {}), code: c, parentUid: uid, online: true, ts: Date.now() };
-  await update(pathRef(c), data);
+  const data = { ...(snap.val() || {}), code: c, parentUid: user.uid, online: true, ts: Date.now() };
+  await update(pathRef(c), { code: c, online: true, ts: data.ts });
   return data;
 };
 
 export const startHeartbeat = (code: string) => {
   const c = norm(code);
   if (!c) return () => {};
-  const onRef = pathRef(c, "online");
-  onDisconnect(onRef).set(false).catch(() => {});
-  const beat = () => {
-    set(onRef, true).catch(() => {});
-    update(pathRef(c), { online: true, ts: Date.now() }).catch(() => {});
-  };
-  beat();
-  const id = window.setInterval(beat, 20000);
+  let cancelled = false;
+  let intervalId: number | undefined;
+  let onRef: ReturnType<typeof pathRef> | undefined;
+  void ensureAuthenticatedUser().then(() => {
+    if (cancelled) return;
+    const heartbeatRef = pathRef(c, "online");
+    onRef = heartbeatRef;
+    onDisconnect(heartbeatRef).set(false).catch((error) => console.error("RTDB disconnect setup failed:", error));
+    const beat = () => {
+      set(heartbeatRef, true).catch((error) => console.error("RTDB heartbeat failed:", error));
+      update(pathRef(c), { online: true, ts: Date.now() }).catch((error) => console.error("RTDB heartbeat failed:", error));
+    };
+    beat();
+    intervalId = window.setInterval(beat, 20000);
+  }).catch((error) => console.error("Firebase authentication failed before heartbeat:", error));
   return () => {
-    window.clearInterval(id);
-    set(onRef, false).catch(() => {});
+    cancelled = true;
+    if (intervalId !== undefined) window.clearInterval(intervalId);
+    if (onRef) set(onRef, false).catch((error) => console.error("RTDB heartbeat cleanup failed:", error));
   };
 };
 
@@ -80,13 +113,22 @@ export const startHeartbeat = (code: string) => {
 export const pushData = (code: string, sub: string, data: any) => {
   const c = norm(code);
   if (!c) return Promise.resolve();
-  return update(pathRef(c, sub), { ...clean(data), ts: Date.now() });
+  return ensureAuthenticatedUser().then(() => update(pathRef(c, sub), { ...clean(data), ts: Date.now() }));
 };
 
 export const watchData = (code: string, sub: string, cb: (val: any) => void) => {
   const c = norm(code);
   if (!c) return () => {};
-  return onValue(pathRef(c, sub), (snap) => cb(snap.val() ?? null));
+  let cancelled = false;
+  let unsubscribe: (() => void) | undefined;
+  void ensureAuthenticatedUser().then(() => {
+    if (cancelled) return;
+    unsubscribe = onValue(pathRef(c, sub), (snap) => cb(snap.val() ?? null));
+  }).catch((error) => console.error("Firebase authentication failed before RTDB subscription:", error));
+  return () => {
+    cancelled = true;
+    unsubscribe?.();
+  };
 };
 
 export const isDeviceLive = (dev: any, maxAgeMs = 45000) =>
@@ -113,12 +155,15 @@ export const watchCmd = (code: string, cb: (cmd: any) => void) => {
   });
 };
 
-export const ackCmd = (code: string) =>
-  update(pathRef(code, "control"), { ack: true, ackAt: Date.now() });
+export const ackCmd = async (code: string) => {
+  await ensureAuthenticatedUser();
+  return update(pathRef(code, "control"), { ack: true, ackAt: Date.now() });
+};
 
 // ---------------- WEBRTC SIGNALING ----------------
-export const startStreamNode = (code: string, mode: StreamMode) =>
-  set(pathRef(code, "stream"), {
+export const startStreamNode = async (code: string, mode: StreamMode) => {
+  await ensureAuthenticatedUser();
+  return set(pathRef(code, "stream"), {
     mode,
     status: "active",
     startedAt: Date.now(),
@@ -128,15 +173,20 @@ export const startStreamNode = (code: string, mode: StreamMode) =>
     childCandidates: null,
     parentCandidates: null,
   });
+};
 
-export const updateStreamStatus = (code: string, status: "active" | "stopped" | "error") =>
-  update(pathRef(code, "stream"), {
+export const updateStreamStatus = async (code: string, status: "active" | "stopped" | "error") => {
+  await ensureAuthenticatedUser();
+  return update(pathRef(code, "stream"), {
     status,
     updatedAt: Date.now(),
   });
+};
 
-export const sendSDP = (code: string, type: "offer" | "answer", sdp: RTCSessionDescriptionInit) =>
-  set(pathRef(code, `stream/${type}`), clean({ type: sdp.type, sdp: sdp.sdp }));
+export const sendSDP = async (code: string, type: "offer" | "answer", sdp: RTCSessionDescriptionInit) => {
+  await ensureAuthenticatedUser();
+  return set(pathRef(code, `stream/${type}`), clean({ type: sdp.type, sdp: sdp.sdp }));
+};
 
 export const watchSDP = (
   code: string,
@@ -155,7 +205,7 @@ export const addIce = (
   const c = norm(code);
   if (!c || !candidate) return Promise.resolve();
   const raw = typeof (candidate as any).toJSON === "function" ? (candidate as any).toJSON() : candidate;
-  return push(pathRef(c, `stream/${side}`), clean(raw));
+  return ensureAuthenticatedUser().then(() => push(pathRef(c, `stream/${side}`), clean(raw)));
 };
 
 export const watchIce = (
@@ -165,10 +215,22 @@ export const watchIce = (
 ) => {
   const c = norm(code);
   if (!c) return () => {};
-  return onChildAdded(pathRef(c, `stream/${side}`), (snap) => {
-    const val = snap.val();
-    if (val) cb(val);
-  });
+  let cancelled = false;
+  let unsubscribe: (() => void) | undefined;
+  void ensureAuthenticatedUser().then(() => {
+    if (cancelled) return;
+    unsubscribe = onChildAdded(pathRef(c, `stream/${side}`), (snap) => {
+      const val = snap.val();
+      if (val) cb(val);
+    });
+  }).catch((error) => console.error("Firebase authentication failed before ICE subscription:", error));
+  return () => {
+    cancelled = true;
+    unsubscribe?.();
+  };
 };
 
-export const stopStreamNode = (code: string) => remove(pathRef(code, "stream"));
+export const stopStreamNode = async (code: string) => {
+  await ensureAuthenticatedUser();
+  return remove(pathRef(code, "stream"));
+};

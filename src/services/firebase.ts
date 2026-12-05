@@ -1,8 +1,9 @@
 import { sendEmailVerification } from "firebase/auth";
-import { ref, set, update, onValue, get, remove } from "firebase/database";
+import { ref, set, update, onValue, get, remove, runTransaction } from "firebase/database";
 import {
   auth,
   db,
+  ensureAuthenticatedUser,
   onAuthStateChanged,
   norm,
   pathRef,
@@ -30,6 +31,7 @@ import {
 export {
   auth,
   db,
+  ensureAuthenticatedUser,
   onAuthStateChanged,
   sendEmailVerification,
   norm,
@@ -60,6 +62,30 @@ export const database = db;
 
 export const sanitizeForRTDB = (data: any) =>
   JSON.parse(JSON.stringify(data ?? {}, (_, v) => (typeof v === "number" && !Number.isFinite(v) ? 0 : v)));
+
+const subscribeAfterAuthentication = (subscribe: () => () => void) => {
+  let cancelled = false;
+  let unsubscribe: (() => void) | undefined;
+  void ensureAuthenticatedUser().then(() => {
+    if (!cancelled) unsubscribe = subscribe();
+  }).catch((error) => console.error("Firebase authentication failed before RTDB subscription:", error));
+  return () => {
+    cancelled = true;
+    unsubscribe?.();
+  };
+};
+
+export const bindChildUid = async (code: string, childUid: string) => {
+  const user = await ensureAuthenticatedUser();
+  if (childUid !== user.uid) throw new Error("Child UID must match the authenticated user.");
+  const binding = await runTransaction(pathRef(code, "childUid"), (existingUid) => {
+    if (existingUid == null || existingUid === childUid) return childUid;
+    return;
+  }, { applyLocally: false });
+  if (!binding.committed || binding.snapshot.val() !== childUid) {
+    throw new Error("This device is already bound to another child account.");
+  }
+};
 
 const toList = (v: any) => (Array.isArray(v) ? v : v && typeof v === "object" ? Object.values(v) : []);
 
@@ -102,6 +128,9 @@ export const getOrCreateChildPairingCode = async (
   deviceId: string,
   modelName = "Child Device"
 ) => {
+  const user = await ensureAuthenticatedUser();
+  if (uid !== user.uid) throw new Error("Child UID must match the authenticated user.");
+
   // 1. Check if this account already has linked child devices (supports multi-device)
   const childrenSnap = await get(ref(db, `parents/${uid}/children`));
   if (childrenSnap.exists()) {
@@ -121,6 +150,7 @@ export const getOrCreateChildPairingCode = async (
     if (existingChild?.pairingCode) {
       const linkedCode = norm(existingChild.pairingCode);
       await set(ref(db, `user_pairing_codes/${uid}`), linkedCode).catch(() => {});
+      await bindChildUid(linkedCode, user.uid);
       return linkedCode;
     }
   }
@@ -132,6 +162,7 @@ export const getOrCreateChildPairingCode = async (
     const devSnap = await get(pathRef(savedCode));
     const devData = devSnap.val();
     if (devSnap.exists() && devData?.status !== "deleted" && devData?.status !== "unpaired") {
+      await bindChildUid(savedCode, user.uid);
       return savedCode;
     }
   }
@@ -139,22 +170,22 @@ export const getOrCreateChildPairingCode = async (
   // 3. First-time install only: generate a brand new pairing code
   const code = makeCode();
   const now = Date.now();
+  await bindChildUid(code, user.uid);
   await update(ref(db), {
     [`user_pairing_codes/${uid}`]: code,
-    [`devices/${code}`]: {
-      deviceId,
-      childId: `child_${code}`,
-      pairingCode: code,
-      deviceModelName: modelName,
-      online: true,
-      ts: now,
-      lastSeen: new Date(now).toISOString(),
-    },
+    [`devices/${code}/deviceId`]: deviceId,
+    [`devices/${code}/childId`]: `child_${code}`,
+    [`devices/${code}/pairingCode`]: code,
+    [`devices/${code}/deviceModelName`]: modelName,
+    [`devices/${code}/online`]: true,
+    [`devices/${code}/ts`]: now,
+    [`devices/${code}/lastSeen`]: new Date(now).toISOString(),
   });
   return code;
 };
 
 export const searchAndVerifyChildDevice = async (code: string): Promise<DeviceVerificationResult> => {
+  await ensureAuthenticatedUser();
   const c = norm(code);
   if (!c || c.length < 4) {
     throw new Error("Please enter a valid binding code (e.g. FG-ABCDEF).");
@@ -180,6 +211,8 @@ export const searchAndVerifyChildDevice = async (code: string): Promise<DeviceVe
 };
 
 export const pairChildDevice = async (parentUid: string, code: string, customModelName?: string) => {
+  const user = await ensureAuthenticatedUser();
+  if (parentUid !== user.uid) throw new Error("Parent UID must match the authenticated user.");
   const c = norm(code);
   if (!c) throw new Error("Invalid pairing code");
   const existing = (await claimCode(c, parentUid)) || {};
@@ -212,9 +245,11 @@ export const deleteChildDevice = async (
   childId?: string,
   parentUid?: string
 ) => {
+  const user = await ensureAuthenticatedUser();
   const c = norm(codeOrId).replace(/^CHILD_|^DEV_/, "");
   const uid = parentUid || getSavedUid();
   if (!uid) return false;
+  if (uid !== user.uid) throw new Error("Parent UID must match the authenticated user.");
 
   const removals: Promise<any>[] = [];
   if (childId) removals.push(remove(ref(db, `parents/${uid}/children/${childId}`)));
@@ -250,18 +285,21 @@ export const deleteChildDevice = async (
   return true;
 };
 
-export const handleResetConsoleData = (parentUid: string) =>
-  Promise.allSettled([
+export const handleResetConsoleData = async (parentUid: string) => {
+  const user = await ensureAuthenticatedUser();
+  if (parentUid !== user.uid) throw new Error("Parent UID must match the authenticated user.");
+  return Promise.allSettled([
     remove(ref(db, `parents/${parentUid}/children`)),
     remove(ref(db, `user_pairing_codes/${parentUid}`)),
   ]);
+};
 
 export const subscribeToChildDevices = (
   parentUid: string,
   cb: (list: any[]) => void,
   onError?: (err: Error) => void
 ) =>
-  onValue(
+  subscribeAfterAuthentication(() => onValue(
     ref(db, `parents/${parentUid}/children`),
     (snap) => {
       const val = snap.val();
@@ -276,7 +314,7 @@ export const subscribeToChildDevices = (
       );
     },
     onError
-  );
+  ));
 
 export const subscribeToChildDeviceTelemetry = (
   code: string,
@@ -285,14 +323,14 @@ export const subscribeToChildDeviceTelemetry = (
 ) => {
   const c = norm(code);
   if (!c) return () => {};
-  return onValue(
+  return subscribeAfterAuthentication(() => onValue(
     pathRef(c),
     (snap) => {
       const v = snap.val();
       cb(v ? { ...v, pairingCode: c, isOnline: isDeviceLive(v) } : null);
     },
     onError
-  );
+  ));
 };
 
 export const subscribeToChildLocation = (
@@ -302,7 +340,7 @@ export const subscribeToChildLocation = (
 ) => {
   const c = norm(code);
   if (!c) return () => {};
-  return onValue(
+  return subscribeAfterAuthentication(() => onValue(
     pathRef(c, "location"),
     (snap) => {
       const v = snap.val();
@@ -331,7 +369,7 @@ export const subscribeToChildLocation = (
       });
     },
     onError
-  );
+  ));
 };
 
 export const subscribeToChildCallLogs = (
@@ -341,7 +379,7 @@ export const subscribeToChildCallLogs = (
 ) => {
   const c = norm(code);
   if (!c) return () => {};
-  return onValue(pathRef(c, "callLogs"), (snap) => cb(toList(snap.val())), onError);
+  return subscribeAfterAuthentication(() => onValue(pathRef(c, "callLogs"), (snap) => cb(toList(snap.val())), onError));
 };
 
 export const subscribeToChildAppUsage = (
@@ -351,7 +389,7 @@ export const subscribeToChildAppUsage = (
 ) => {
   const c = norm(code);
   if (!c) return () => {};
-  return onValue(pathRef(c, "appUsage"), (snap) => cb(toList(snap.val())), onError);
+  return subscribeAfterAuthentication(() => onValue(pathRef(c, "appUsage"), (snap) => cb(toList(snap.val())), onError));
 };
 
 export const subscribeToChildNotifications = (
@@ -361,27 +399,31 @@ export const subscribeToChildNotifications = (
 ) => {
   const c = norm(code);
   if (!c) return () => {};
-  return onValue(pathRef(c, "notifications"), (snap) => cb(toList(snap.val())), onError);
+  return subscribeAfterAuthentication(() => onValue(pathRef(c, "notifications"), (snap) => cb(toList(snap.val())), onError));
 };
 
-export const updateChildLocation = (code: string, location: Record<string, any>) => {
+export const updateChildLocation = async (code: string, location: Record<string, any>) => {
+  await ensureAuthenticatedUser();
   const c = norm(code);
   return c
     ? set(pathRef(c, "location"), { ...sanitizeForRTDB(location), updatedAt: Date.now() })
     : Promise.resolve();
 };
 
-export const updateChildAppUsage = (code: string, appUsage: any) => {
+export const updateChildAppUsage = async (code: string, appUsage: any) => {
+  await ensureAuthenticatedUser();
   const c = norm(code);
   return c ? set(pathRef(c, "appUsage"), sanitizeForRTDB(appUsage)) : Promise.resolve();
 };
 
-export const updateChildCallLogs = (code: string, callLogs: any) => {
+export const updateChildCallLogs = async (code: string, callLogs: any) => {
+  await ensureAuthenticatedUser();
   const c = norm(code);
   return c ? set(pathRef(c, "callLogs"), sanitizeForRTDB(callLogs)) : Promise.resolve();
 };
 
-export const updateChildNotifications = (code: string, notifications: any) => {
+export const updateChildNotifications = async (code: string, notifications: any) => {
+  await ensureAuthenticatedUser();
   const c = norm(code);
   return c ? set(pathRef(c, "notifications"), sanitizeForRTDB(notifications)) : Promise.resolve();
 };
@@ -399,6 +441,7 @@ export const pushChildNotification = async (
     timestamp?: number;
   }
 ) => {
+  await ensureAuthenticatedUser();
   const c = norm(code);
   if (!c) return;
   const now = notif.timestamp || Date.now();

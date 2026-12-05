@@ -3,7 +3,9 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' as android_plugins;
 import 'package:device_info_plus/device_info_plus.dart';
+import 'package:firebase_database/firebase_database.dart';
 
+import '../../auth/auth_service.dart';
 import '../data/models/telemetry_payload.dart';
 import '../core/services/rtdb_client_service.dart';
 import '../core/services/battery_service.dart';
@@ -37,6 +39,7 @@ class ChildViewModel extends ChangeNotifier {
   Timer? _pairingCheckTimer;
   Timer? _heartbeatTimer;
   String? _parentUid;
+  String? _childUid;
   String? _childId;
   int _secondsRemaining = 300;
   String? _guardianEmail;
@@ -176,6 +179,9 @@ class ChildViewModel extends ChangeNotifier {
 
   /// Initializes device ID, reads real physical hardware info, and starts foreground protection
   Future<void> _initializeDevice() async {
+    final authUser = await AuthService().ensureAuthenticatedUser();
+    _childUid = authUser.uid;
+
     // 1. Fetch real physical Android hardware device model and stable ID
     await _detectPhysicalHardwareInfo();
 
@@ -198,6 +204,7 @@ class ChildViewModel extends ChangeNotifier {
       if (existingDevice != null && existingDevice['status'] == 'paired') {
         _isPaired = true;
         _pairingCode = existingDevice['pairingCode']?.toString() ?? _pairingCode;
+        await _bindChildUidToDevice();
         _onPairingSuccess();
         notifyListeners();
       } else {
@@ -215,8 +222,11 @@ class ChildViewModel extends ChangeNotifier {
           // Create new pending bind
           await _publishPendingBind();
         }
+        await _bindChildUidToDevice();
         _startPairingCheckTimer();
       }
+    } else {
+      await _bindChildUidToDevice();
     }
 
     _startHeartbeat();
@@ -275,6 +285,7 @@ class ChildViewModel extends ChangeNotifier {
   /// Strictly enforces one active pairing code per parent account.
   Future<void> _publishPendingBind() async {
     if (_parentUid == null) return;
+    await _bindChildUidToDevice();
     
     // 1. Cleanup: Check for any existing pending binds for this account and remove them
     try {
@@ -305,6 +316,29 @@ class ChildViewModel extends ChangeNotifier {
     };
 
     await _rtdbClient.updatePath('pending_binds/$_pairingCode', payload);
+    await _rtdbClient.updatePath('devices/$_pairingCode', {
+      'deviceId': _deviceId,
+      'childId': _childId,
+      'pairingCode': _pairingCode,
+      'deviceModelName': _deviceModelName,
+      'status': 'pending_bind',
+    });
+  }
+
+  Future<void> _bindChildUidToDevice() async {
+    final childUid = _childUid;
+    if (childUid == null) throw StateError('Child Firebase Auth UID is unavailable.');
+    final result = await FirebaseDatabase.instance
+        .ref('devices/$_pairingCode/childUid')
+        .runTransaction((currentValue) {
+      if (currentValue == null || currentValue == childUid) {
+        return Transaction.success(childUid);
+      }
+      return Transaction.abort();
+    }, applyLocally: false);
+    if (!result.committed || result.snapshot.value != childUid) {
+      throw StateError('This device code is already bound to another child account.');
+    }
   }
 
   /// Publishes pairing record into Firebase RTDB under the parent's specific account path
@@ -333,6 +367,7 @@ class ChildViewModel extends ChangeNotifier {
     final oldCode = _pairingCode;
     _pairingCode = forcedCode ?? _generateFlashGetCode();
     _secondsRemaining = 300;
+    await _bindChildUidToDevice();
     await _publishPendingBind();
     notifyListeners();
   }

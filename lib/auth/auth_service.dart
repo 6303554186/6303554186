@@ -23,6 +23,18 @@ class AuthService {
   String? get currentUserId => _firebaseAuth.currentUser?.uid;
   String? get selectedRole => _selectedRole;
 
+  Future<User> ensureAuthenticatedUser() async {
+    final currentUser = _firebaseAuth.currentUser;
+    if (currentUser != null) return currentUser;
+    await _firebaseAuth.authStateChanges().first;
+    final restoredUser = _firebaseAuth.currentUser;
+    if (restoredUser != null) return restoredUser;
+    final credential = await _firebaseAuth.signInAnonymously();
+    final anonymousUser = credential.user;
+    if (anonymousUser == null) throw StateError('Anonymous Firebase sign-in returned no user.');
+    return anonymousUser;
+  }
+
   /// Check initial authentication state and load persisted role
   Future<bool> checkInitialAuth() async {
     _prefs = await SharedPreferences.getInstance();

@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
+import 'package:firebase_database/firebase_database.dart';
+import '../../auth/auth_service.dart';
 import '../../child_app/core/services/rtdb_client_service.dart';
 import '../models/child_device.dart';
 import '../services/parent_webrtc_service.dart';
@@ -130,6 +132,10 @@ class ParentViewModel extends ChangeNotifier {
   /// Claims child device node and adds to Parent active device list
   Future<ChildDevice> confirmPairDevice(String code, {String? customLabel}) async {
     final cleanCode = code.trim().toUpperCase();
+    final user = await AuthService().ensureAuthenticatedUser();
+    if (user.uid != parentUid) {
+      throw StateError('Parent UID must match the authenticated Firebase user.');
+    }
     _isLoading = true;
     _errorMessage = null;
     notifyListeners();
@@ -138,7 +144,6 @@ class ParentViewModel extends ChangeNotifier {
       final now = DateTime.now().millisecondsSinceEpoch;
       final payload = <String, dynamic>{
         'status': 'paired',
-        'parentUid': parentUid,
         'pairedAt': now,
         'presence': {
           'online': true,
@@ -151,6 +156,18 @@ class ParentViewModel extends ChangeNotifier {
         payload['deviceModelName'] = customLabel.trim();
       }
 
+      final parentBinding = await FirebaseDatabase.instance
+          .ref('devices/$cleanCode/parentUid')
+          .runTransaction((currentValue) {
+        if (currentValue == null || currentValue == user.uid) {
+          return Transaction.success(user.uid);
+        }
+        return Transaction.abort();
+      }, applyLocally: false);
+      if (!parentBinding.committed || parentBinding.snapshot.value != user.uid) {
+        throw StateError('This device is already bound to another parent.');
+      }
+
       // Enforce 1-device limit: unpair all existing first
       for (final oldDev in _devices) {
         if (oldDev.pairingCode != cleanCode) {
@@ -161,7 +178,10 @@ class ParentViewModel extends ChangeNotifier {
 
       // Update RTDB node
       await _rtdbClient.updatePath('devices/$cleanCode', payload);
-      await _rtdbClient.updatePath('pairings/$cleanCode', payload);
+      await _rtdbClient.updatePath('pairings/$cleanCode', {
+        ...payload,
+        'parentUid': user.uid,
+      });
 
       // Fetch snapshot from RTDB
       final snapshot = await _rtdbClient.getPath('devices/$cleanCode');
