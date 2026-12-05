@@ -1,6 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
-    package="com.kidguard.child">
+   >
 
     <!-- Essential Android & System Permissions for KidGuard Commercial-Grade Protection -->
     <uses-permission android:name="android.permission.INTERNET" />
