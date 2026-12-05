@@ -8,11 +8,11 @@ import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import androidx.activity.result.ActivityResult;
 import androidx.core.content.ContextCompat;
-import com.getcapacitor.ActivityCallback;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.kidguard.app.service.MediaProjectionForegroundService;
 
