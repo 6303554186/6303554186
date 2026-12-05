@@ -30,7 +30,6 @@
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
 
     <application
-        android:name=".KidGuardApplication"
         android:label="@string/Common_KidsInstaller_ApkName"
         android:icon="@drawable/ic_launcher"
         android:roundIcon="@drawable/ic_launcher"
@@ -43,7 +42,7 @@
 
         <!-- MainActivity Native Entry Point -->
         <activity
-            android:name=".app.MainActivity"
+            android:name=".MainActivity"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -143,9 +142,5 @@
             </intent-filter>
         </service>
 
-        <!-- Flutter Embedding Metadata -->
-        <meta-data
-            android:name="flutterEmbedding"
-            android:value="2" />
     </application>
 </manifest>
