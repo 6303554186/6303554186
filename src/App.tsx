@@ -46,12 +46,13 @@ import {
   signUpWithEmail,
   signOut as fbSignOut,
   onAuthStateChanged,
+  getNativeStreamingCredentials,
   getOrCreateChildPairingCode,
   sendEmailVerification,
   detectDeviceName,
   syncDeviceName
 } from './services/firebase';
-import { startChildWebRTCSession, startChildScreenShareSession, updateDeviceScreen } from './services/webrtc';
+import { getPeerConfiguration, startChildWebRTCSession, startChildScreenShareSession } from './services/webrtc';
 import { NativeScreenCapture } from './services/nativeScreenCapture';
 import { pushNotif } from './services/notifPipeline';
 import { ref, update, set, onDisconnect, get } from 'firebase/database';
@@ -166,6 +167,22 @@ const normalizeDeviceCode = (dev: ParentChildDevice): string =>
 
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }],
+};
+
+const stopNativeCameraService = () => {
+  if (Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('NativeScreenCapture')) {
+    void NativeScreenCapture.stopCameraService().catch((error: unknown) => {
+      console.error('[KidGuard] Failed to stop native camera streaming:', error);
+    });
+  }
+};
+
+const stopNativeScreenCapture = () => {
+  if (Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('NativeScreenCapture')) {
+    void NativeScreenCapture.stopCapture().catch((error: unknown) => {
+      console.error('[KidGuard] Failed to stop native screen capture:', error);
+    });
+  }
 };
 
 const AppContent: React.FC = () => {
@@ -811,11 +828,6 @@ const AppContent: React.FC = () => {
   const cleanupCameraHardware = useCallback(() => {
     cameraSessionCleanupRef.current?.();
     cameraSessionCleanupRef.current = null;
-    if (Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('NativeScreenCapture')) {
-      void NativeScreenCapture.stopCameraService().catch((error: unknown) => {
-        console.error('[KidGuard] Failed to stop camera foreground service:', error);
-      });
-    }
     if (childCameraStreamRef.current) {
       childCameraStreamRef.current.getTracks().forEach((track) => track.stop());
       childCameraStreamRef.current = null;
@@ -839,6 +851,17 @@ const AppContent: React.FC = () => {
       setChildStreamStatus(`Switching to ${nextFacing === 'user' ? 'Front' : 'Back'} camera…`);
       let nextStream: MediaStream | null = null;
       try {
+        if (
+          Capacitor.getPlatform() === 'android' &&
+          Capacitor.isPluginAvailable('NativeScreenCapture') &&
+          !cameraVideoSenderRef.current
+        ) {
+          await NativeScreenCapture.switchCamera(nextFacing === 'user' ? 'front' : 'back');
+          cameraFacingRef.current = nextFacing;
+          setCameraFacing(nextFacing);
+          setChildStreamStatus('Native camera switched');
+          return;
+        }
         if (!navigator.mediaDevices?.getUserMedia) {
           throw new Error('Camera API unavailable');
         }
@@ -969,6 +992,7 @@ const AppContent: React.FC = () => {
       if (!cmd) return;
 
       if (cmd === 'startScreenShare') {
+        stopNativeCameraService();
         cameraStartRequestedRef.current = false;
         setCameraStreamActive(false);
         setAudioStreamActive(false);
@@ -978,10 +1002,12 @@ const AppContent: React.FC = () => {
         showToast('Parent started Screen Mirroring');
       } else if (cmd === 'stopScreenShare') {
         setScreenMirrorActive(false);
+        stopNativeScreenCapture();
         setChildScreenStatus('');
         await stopStreamNode(pairingCode).catch(() => {});
         showToast('Screen Mirroring stopped');
       } else if (cmd === 'startCamera' || cmd === 'startStream') {
+        stopNativeScreenCapture();
         setAudioStreamActive(false);
         setScreenMirrorActive(false);
         const requestedFacing =
@@ -1005,6 +1031,7 @@ const AppContent: React.FC = () => {
         }
       } else if (cmd === 'stopStream') {
         cameraStartRequestedRef.current = false;
+        stopNativeCameraService();
         setCameraStreamActive(false);
         setAudioStreamActive(false);
         setScreenMirrorActive(false);
@@ -1012,6 +1039,8 @@ const AppContent: React.FC = () => {
         showToast('Live stream stopped');
       } else if (cmd === 'startAudio') {
         cameraStartRequestedRef.current = false;
+        stopNativeCameraService();
+        stopNativeScreenCapture();
         setCameraStreamActive(false);
         setScreenMirrorActive(false);
         setAudioStreamActive(true);
@@ -1117,13 +1146,17 @@ const AppContent: React.FC = () => {
       if (isAndroidNative) {
         cameraStatusListener = await NativeScreenCapture.addListener('cameraStatus', (event) => {
           if (!active) return;
-          if (event.status === 'stop_requested' || event.status === 'task_removed') {
+          if (event.status === 'stop_requested' || event.status === 'stopped') {
             setCameraStreamActive(false);
             setChildStreamStatus('Camera stream stopped');
+          } else if (event.status === 'task_removed') {
+            setChildStreamStatus('App removed from Recents; native stream service remains active');
+          } else if (event.status === 'connected') {
+            setChildStreamStatus('Native WebRTC stream connected');
           } else if (event.status === 'error') {
             setCameraStreamActive(false);
-            setChildStreamStatus('Unable to keep camera stream active in the background');
-            showToast('Camera foreground service failed to start');
+            setChildStreamStatus(event.message || 'Native streaming failed');
+            showToast(event.message || 'Native streaming failed');
           }
         });
         if (!active) {
@@ -1136,6 +1169,21 @@ const AppContent: React.FC = () => {
         if (!permission.granted) {
           throw new Error('Notification permission is required to show the active camera service.');
         }
+        const streamingPermission = await NativeScreenCapture.requestStreamingPermissions();
+        if (!active) return;
+        if (!streamingPermission.granted) {
+          throw new Error('Camera and microphone permissions are required for native streaming.');
+        }
+        const credentials = await getNativeStreamingCredentials();
+        const rtcConfiguration = await getPeerConfiguration();
+        if (!active) return;
+        await NativeScreenCapture.startCameraService({
+          ...credentials,
+          pairingCode,
+          cameraFacing: cameraFacingRef.current === 'user' ? 'front' : 'back',
+          iceServers: JSON.stringify(rtcConfiguration.iceServers),
+        });
+        return;
       }
 
       const session = await startChildWebRTCSession(pairingCode, {
@@ -1145,13 +1193,6 @@ const AppContent: React.FC = () => {
             return;
           }
           childCameraStreamRef.current = stream;
-          if (isAndroidNative) {
-            await NativeScreenCapture.startCameraService();
-            if (!active) {
-              await NativeScreenCapture.stopCameraService();
-              stream.getTracks().forEach((track) => track.stop());
-            }
-          }
         },
         onStatusChange: (status) => {
           if (active) setChildStreamStatus(status);
@@ -1186,6 +1227,7 @@ const AppContent: React.FC = () => {
       setChildStreamStatus(`Failed to start stream: ${message}`);
       showToast(`Camera Error: ${message}`);
       setCameraStreamActive(false);
+      stopNativeCameraService();
       cleanupCameraHardware();
     });
 
@@ -1215,30 +1257,16 @@ const AppContent: React.FC = () => {
       const listenerHandles: { remove: () => Promise<void> }[] = [];
       const startNativeScreenCapture = async () => {
         try {
-          const frameHandle = await NativeScreenCapture.addListener('frame', (frame) => {
-            if (!active || !frame.dataUrl || !database) return;
-            void updateDeviceScreen(pairingCode, {
-              frame: frame.dataUrl,
-              timestamp: frame.timestamp,
-              status: 'streaming',
-              isSharing: true,
-              fps: 1,
-              source: 'native_media_projection',
-            }).catch((error: unknown) => {
-              console.error('[KidGuard] Failed to sync screen frame:', error);
-              setChildScreenStatus('Error: Unable to sync screen frame');
-            });
-          });
-          if (!active) {
-            await frameHandle.remove();
-            return;
+          const notificationPermission = await NativeScreenCapture.requestCameraNotificationPermission();
+          if (!notificationPermission.granted) {
+            throw new Error('Notification permission is required for visible screen sharing.');
           }
-          listenerHandles.push(frameHandle);
-
           const statusHandle = await NativeScreenCapture.addListener('status', (event) => {
             if (!active) return;
             if (event.status === 'started') {
               setChildScreenStatus('Screen sharing is active');
+            } else if (event.status === 'task_removed') {
+              setChildScreenStatus('App removed from Recents; screen sharing service remains active');
             } else if (event.status === 'stopped') {
               setChildScreenStatus('Screen sharing stopped');
               setScreenMirrorActive(false);
@@ -1260,7 +1288,11 @@ const AppContent: React.FC = () => {
           if (!active) return;
 
           setChildScreenStatus('Requesting Android screen sharing permission…');
-          const result = await NativeScreenCapture.startCapture();
+          const credentials = await getNativeStreamingCredentials();
+          const result = await NativeScreenCapture.startCapture({
+            ...credentials,
+            pairingCode,
+          });
           if (!active && result.started) {
             await NativeScreenCapture.stopCapture();
           } else if (active && !result.started) {
@@ -1281,9 +1313,6 @@ const AppContent: React.FC = () => {
         active = false;
         listenerHandles.forEach((handle) => {
           void handle.remove();
-        });
-        void NativeScreenCapture.stopCapture().catch((error: unknown) => {
-          console.error('[KidGuard] Failed to stop native screen capture:', error);
         });
       };
     }
@@ -1447,6 +1476,8 @@ const AppContent: React.FC = () => {
 
   const handleSignOut = async () => {
     cleanupAudioWebRTC();
+    stopNativeCameraService();
+    stopNativeScreenCapture();
     cleanupCameraHardware();
     stopCachedScreenStream();
     setScreenMirrorActive(false);
@@ -1469,6 +1500,8 @@ const AppContent: React.FC = () => {
 
   const handleSwitchRole = () => {
     cleanupAudioWebRTC();
+    stopNativeCameraService();
+    stopNativeScreenCapture();
     cleanupCameraHardware();
     stopCachedScreenStream();
     setAudioStreamActive(false);
@@ -1482,6 +1515,7 @@ const AppContent: React.FC = () => {
   const handleToggleScreenMirror = () => {
     if (!pairingCode) return;
     const next = !screenMirrorActive;
+    if (!next) stopNativeScreenCapture();
     setScreenMirrorActive(next);
     showToast(next ? 'Screen Mirroring started' : 'Screen Mirroring stopped');
     if (database) {
@@ -1497,6 +1531,7 @@ const AppContent: React.FC = () => {
   const handleToggleCameraStream = () => {
     if (!pairingCode) return;
     const next = !cameraStreamActive;
+    if (!next) stopNativeCameraService();
     setCameraStreamActive(next);
     showToast(next ? 'Remote Camera Stream active' : 'Remote Camera Stream stopped');
     if (database) {

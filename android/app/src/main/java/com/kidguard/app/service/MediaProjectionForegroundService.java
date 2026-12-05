@@ -29,6 +29,10 @@ import com.kidguard.app.MainActivity;
 import com.kidguard.app.R;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONObject;
 
 public class MediaProjectionForegroundService extends Service {
 
@@ -48,6 +52,8 @@ public class MediaProjectionForegroundService extends Service {
     private static final int NOTIFICATION_ID = 4102;
     private static final long FRAME_INTERVAL_MS = 1000;
     private static final int MAX_FRAME_WIDTH = 480;
+    private final ExecutorService rtdbExecutor = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean frameWritePending = new AtomicBoolean();
 
     private MediaProjection mediaProjection;
     private MediaProjection.Callback projectionCallback;
@@ -57,6 +63,8 @@ public class MediaProjectionForegroundService extends Service {
     private Handler captureHandler;
     private volatile boolean stopping;
     private long lastFrameAt;
+    private String pairingCode;
+    private FirebaseRtdbRestClient database;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -67,6 +75,26 @@ public class MediaProjectionForegroundService extends Service {
         }
         if (!ACTION_START.equals(intent.getAction())) return START_NOT_STICKY;
         if (mediaProjection != null) return START_NOT_STICKY;
+
+        pairingCode = intent.getStringExtra(CameraForegroundService.EXTRA_CODE);
+        String uid = intent.getStringExtra(CameraForegroundService.EXTRA_UID);
+        String apiKey = intent.getStringExtra(CameraForegroundService.EXTRA_API_KEY);
+        String databaseUrl = intent.getStringExtra(CameraForegroundService.EXTRA_DATABASE_URL);
+        String refreshToken = intent.getStringExtra(CameraForegroundService.EXTRA_REFRESH_TOKEN);
+        if (pairingCode == null || !pairingCode.matches("[A-Z0-9-]{4,64}") ||
+                uid == null || apiKey == null ||
+                databaseUrl == null || refreshToken == null) {
+            reportError("Authenticated screen-stream configuration is missing.");
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        try {
+            database = new FirebaseRtdbRestClient(apiKey, databaseUrl, refreshToken, uid);
+        } catch (IllegalArgumentException error) {
+            reportError(error.getMessage());
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
 
         int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
         Intent resultData = getResultData(intent);
@@ -192,11 +220,13 @@ public class MediaProjectionForegroundService extends Service {
             ByteArrayOutputStream output = new ByteArrayOutputStream();
             scaled.compress(Bitmap.CompressFormat.JPEG, 45, output);
             scaled.recycle();
+            String encodedFrame = Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP);
             Intent frameIntent = new Intent(ACTION_FRAME);
             frameIntent.setPackage(getPackageName());
-            frameIntent.putExtra(EXTRA_FRAME, Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP));
+            frameIntent.putExtra(EXTRA_FRAME, encodedFrame);
             frameIntent.putExtra(EXTRA_TIMESTAMP, now);
             sendBroadcast(frameIntent);
+            publishFrame(encodedFrame, now);
             lastFrameAt = now;
         } catch (RuntimeException error) {
             Log.e(TAG, "Failed to encode a screen frame.", error);
@@ -207,9 +237,61 @@ public class MediaProjectionForegroundService extends Service {
         }
     }
 
+    private void publishFrame(String jpeg, long timestamp) {
+        FirebaseRtdbRestClient client = database;
+        String code = pairingCode;
+        if (stopping || client == null || code == null ||
+                !frameWritePending.compareAndSet(false, true)) return;
+        try {
+            rtdbExecutor.execute(() -> {
+                try {
+                    JSONObject payload = new JSONObject();
+                    payload.put("frame", "data:image/jpeg;base64," + jpeg);
+                    payload.put("timestamp", timestamp);
+                    payload.put("status", "streaming");
+                    payload.put("isSharing", true);
+                    payload.put("fps", 1);
+                    payload.put("source", "native_media_projection");
+                    payload.put("updatedAt", timestamp);
+                    client.patch("devices/" + code + "/screen", payload);
+                } catch (Exception error) {
+                    Log.e(TAG, "Failed to publish a captured screen frame to RTDB.", error);
+                    reportError("Screen frames could not be synchronized.");
+                    stopCapture(true);
+                } finally {
+                    frameWritePending.set(false);
+                }
+            });
+        } catch (RuntimeException error) {
+            frameWritePending.set(false);
+            Log.e(TAG, "Screen frame write could not be queued.", error);
+        }
+    }
+
     private void stopCapture(boolean stopProjection) {
         if (stopping) return;
         stopping = true;
+        if (database != null && pairingCode != null) {
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("status", "stopped");
+                payload.put("isSharing", false);
+                payload.put("stoppedAt", System.currentTimeMillis());
+                FirebaseRtdbRestClient client = database;
+                String code = pairingCode;
+                rtdbExecutor.execute(() -> {
+                    try {
+                        client.patch("devices/" + code + "/screen", payload);
+                    } catch (Exception error) {
+                        Log.e(TAG, "Failed to publish screen stop state.", error);
+                    } finally {
+                        client.clearCredentials();
+                    }
+                });
+            } catch (Exception error) {
+                Log.e(TAG, "Failed to prepare screen stop state.", error);
+            }
+        }
         if (virtualDisplay != null) {
             virtualDisplay.release();
             virtualDisplay = null;
@@ -288,8 +370,7 @@ public class MediaProjectionForegroundService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        if (mediaProjection != null) sendStatus("stopped", null);
-        stopCapture(true);
+        if (mediaProjection != null) sendStatus("task_removed", null);
         super.onTaskRemoved(rootIntent);
     }
 
@@ -299,6 +380,7 @@ public class MediaProjectionForegroundService extends Service {
             sendStatus("stopped", null);
             stopCapture(true);
         }
+        rtdbExecutor.shutdown();
         super.onDestroy();
     }
 

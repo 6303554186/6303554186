@@ -2,7 +2,7 @@ import { registerPlugin } from '@capacitor/core';
 import type { PluginListenerHandle } from '@capacitor/core';
 
 export interface NativeScreenCaptureStatus {
-  status: 'starting' | 'started' | 'stopped' | 'denied' | 'error';
+  status: string;
   message?: string;
 }
 
@@ -12,14 +12,27 @@ export interface NativeScreenCaptureFrame {
 }
 
 export interface NativeCameraServiceStatus {
-  status: 'started' | 'stop_requested' | 'task_removed' | 'error';
+  status: string;
+  message?: string;
+}
+
+export interface NativeStreamingOptions {
+  pairingCode: string;
+  uid: string;
+  apiKey: string;
+  databaseURL: string;
+  refreshToken: string;
+  iceServers?: string;
+  cameraFacing?: string;
 }
 
 interface NativeScreenCapturePlugin {
   requestCameraNotificationPermission(): Promise<{ granted: boolean }>;
-  startCameraService(): Promise<void>;
+  requestStreamingPermissions(): Promise<{ granted: boolean }>;
+  startCameraService(options: NativeStreamingOptions): Promise<void>;
   stopCameraService(): Promise<void>;
-  startCapture(): Promise<{ started: boolean; status: string }>;
+  switchCamera(cameraFacing: string): Promise<void>;
+  startCapture(options: NativeStreamingOptions): Promise<{ started: boolean; status: string }>;
   stopCapture(): Promise<void>;
   addListener(
     eventName: 'cameraStatus',

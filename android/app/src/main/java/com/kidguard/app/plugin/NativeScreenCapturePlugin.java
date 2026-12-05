@@ -23,7 +23,13 @@ import com.kidguard.app.service.MediaProjectionForegroundService;
 
 @CapacitorPlugin(
     name = "NativeScreenCapture",
-    permissions = { @Permission(alias = "notifications", strings = { Manifest.permission.POST_NOTIFICATIONS }) }
+    permissions = {
+        @Permission(alias = "notifications", strings = { Manifest.permission.POST_NOTIFICATIONS }),
+        @Permission(alias = "streaming", strings = {
+            Manifest.permission.CAMERA,
+            Manifest.permission.RECORD_AUDIO
+        })
+    }
 )
 public class NativeScreenCapturePlugin extends Plugin {
 
@@ -41,6 +47,8 @@ public class NativeScreenCapturePlugin extends Plugin {
                     if (CameraForegroundService.ACTION_EVENT.equals(intent.getAction())) {
                         JSObject event = new JSObject();
                         event.put("status", intent.getStringExtra(CameraForegroundService.EXTRA_STATUS));
+                        String message = intent.getStringExtra("message");
+                        if (message != null) event.put("message", message);
                         notifyListeners("cameraStatus", event);
                         return;
                     }
@@ -92,9 +100,44 @@ public class NativeScreenCapturePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void requestStreamingPermissions(PluginCall call) {
+        if (getPermissionState("streaming") == PermissionState.GRANTED) {
+            JSObject result = new JSObject();
+            result.put("granted", true);
+            call.resolve(result);
+            return;
+        }
+        requestPermissionForAlias("streaming", call, "streamingPermissionResult");
+    }
+
+    @PermissionCallback
+    private void streamingPermissionResult(PluginCall call) {
+        JSObject result = new JSObject();
+        result.put("granted", getPermissionState("streaming") == PermissionState.GRANTED);
+        call.resolve(result);
+    }
+
+    @PluginMethod
     public void startCameraService(PluginCall call) {
+        if (call.getString("pairingCode") == null ||
+                call.getString("uid") == null ||
+                call.getString("apiKey") == null ||
+                call.getString("databaseURL") == null ||
+                call.getString("refreshToken") == null ||
+                call.getString("iceServers") == null) {
+            call.reject("Authenticated camera-stream configuration is missing.");
+            return;
+        }
         Intent serviceIntent = new Intent(getContext(), CameraForegroundService.class);
         serviceIntent.setAction(CameraForegroundService.ACTION_START);
+        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_CODE, "pairingCode");
+        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_UID, "uid");
+        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_API_KEY, "apiKey");
+        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_DATABASE_URL, "databaseURL");
+        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_REFRESH_TOKEN, "refreshToken");
+        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_ICE_SERVERS, "iceServers");
+        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_CAMERA_FACING, "cameraFacing");
+        serviceIntent.putExtra(CameraForegroundService.EXTRA_MODE, "camera");
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 ContextCompat.startForegroundService(getContext(), serviceIntent);
@@ -114,7 +157,24 @@ public class NativeScreenCapturePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void switchCamera(PluginCall call) {
+        Intent serviceIntent = new Intent(getContext(), CameraForegroundService.class);
+        serviceIntent.setAction(CameraForegroundService.ACTION_SWITCH_CAMERA);
+        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_CAMERA_FACING, "cameraFacing");
+        getContext().startService(serviceIntent);
+        call.resolve();
+    }
+
+    @PluginMethod
     public void startCapture(PluginCall call) {
+        if (call.getString("pairingCode") == null ||
+                call.getString("uid") == null ||
+                call.getString("apiKey") == null ||
+                call.getString("databaseURL") == null ||
+                call.getString("refreshToken") == null) {
+            call.reject("Authenticated screen-stream configuration is missing.");
+            return;
+        }
         MediaProjectionManager manager =
             (MediaProjectionManager) getContext().getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         if (manager == null) {
@@ -140,6 +200,11 @@ public class NativeScreenCapturePlugin extends Plugin {
         serviceIntent.setAction(MediaProjectionForegroundService.ACTION_START);
         serviceIntent.putExtra(MediaProjectionForegroundService.EXTRA_RESULT_CODE, result.getResultCode());
         serviceIntent.putExtra(MediaProjectionForegroundService.EXTRA_RESULT_DATA, result.getData());
+        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_CODE, "pairingCode");
+        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_UID, "uid");
+        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_API_KEY, "apiKey");
+        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_DATABASE_URL, "databaseURL");
+        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_REFRESH_TOKEN, "refreshToken");
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 ContextCompat.startForegroundService(getContext(), serviceIntent);
@@ -172,6 +237,11 @@ public class NativeScreenCapturePlugin extends Plugin {
         event.put("status", status);
         if (message != null) event.put("message", message);
         notifyListeners("status", event);
+    }
+
+    private void putStringExtra(PluginCall call, Intent intent, String extra, String key) {
+        String value = call.getString(key);
+        if (value != null) intent.putExtra(extra, value);
     }
 
     @Override

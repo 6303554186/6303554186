@@ -1,5 +1,6 @@
 import { sendEmailVerification } from "firebase/auth";
 import { ref, set, update, onValue, get, remove, runTransaction } from "firebase/database";
+import firebaseConfig from "../../firebase-applet-config.json";
 import {
   auth,
   db,
@@ -59,6 +60,31 @@ export {
 export { detectDeviceName, syncDeviceName } from "./deviceName";
 
 export const database = db;
+
+export const getNativeStreamingCredentials = async () => {
+  const user = await ensureAuthenticatedUser();
+  const serializedUser: unknown = user.toJSON();
+  if (!serializedUser || typeof serializedUser !== "object") {
+    throw new Error("Firebase did not provide native streaming credentials.");
+  }
+  const tokenManager = (serializedUser as Record<string, unknown>).stsTokenManager;
+  if (!tokenManager || typeof tokenManager !== "object") {
+    throw new Error("Firebase refresh credentials are unavailable for native streaming.");
+  }
+  const refreshToken = (tokenManager as Record<string, unknown>).refreshToken;
+  if (typeof refreshToken !== "string" || !refreshToken) {
+    throw new Error("Firebase refresh credentials are unavailable for native streaming.");
+  }
+  const databaseURL = db.app.options.databaseURL;
+  if (!databaseURL) throw new Error("Firebase Realtime Database URL is unavailable for native streaming.");
+
+  return {
+    uid: user.uid,
+    refreshToken,
+    apiKey: firebaseConfig.apiKey,
+    databaseURL,
+  };
+};
 
 export const sanitizeForRTDB = (data: any) =>
   JSON.parse(JSON.stringify(data ?? {}, (_, v) => (typeof v === "number" && !Number.isFinite(v) ? 0 : v)));

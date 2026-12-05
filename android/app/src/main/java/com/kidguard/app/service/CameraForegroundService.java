@@ -7,30 +7,139 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.media.projection.MediaProjection;
 import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.util.Log;
-import android.content.pm.ServiceInfo;
 import androidx.core.app.NotificationCompat;
 import com.kidguard.app.MainActivity;
 import com.kidguard.app.R;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.webrtc.AudioSource;
+import org.webrtc.AudioTrack;
+import org.webrtc.Camera2Enumerator;
+import org.webrtc.CameraEnumerator;
+import org.webrtc.CameraVideoCapturer;
+import org.webrtc.DefaultVideoDecoderFactory;
+import org.webrtc.DefaultVideoEncoderFactory;
+import org.webrtc.EglBase;
+import org.webrtc.IceCandidate;
+import org.webrtc.MediaConstraints;
+import org.webrtc.PeerConnection;
+import org.webrtc.PeerConnectionFactory;
+import org.webrtc.RtpParameters;
+import org.webrtc.SdpObserver;
+import org.webrtc.SessionDescription;
+import org.webrtc.ScreenCapturerAndroid;
+import org.webrtc.SurfaceTextureHelper;
+import org.webrtc.VideoCapturer;
+import org.webrtc.VideoSource;
+import org.webrtc.VideoTrack;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class CameraForegroundService extends Service {
-
     public static final String ACTION_START = "com.kidguard.app.camera_service.START";
     public static final String ACTION_STOP = "com.kidguard.app.camera_service.STOP";
+    public static final String ACTION_SWITCH_CAMERA = "com.kidguard.app.camera_service.SWITCH_CAMERA";
     public static final String ACTION_EVENT = "com.kidguard.app.camera_service.EVENT";
     public static final String EXTRA_STATUS = "status";
+    public static final String EXTRA_CODE = "pairingCode";
+    public static final String EXTRA_UID = "uid";
+    public static final String EXTRA_API_KEY = "apiKey";
+    public static final String EXTRA_DATABASE_URL = "databaseURL";
+    public static final String EXTRA_REFRESH_TOKEN = "refreshToken";
+    public static final String EXTRA_ICE_SERVERS = "iceServers";
+    public static final String EXTRA_CAMERA_FACING = "cameraFacing";
+    public static final String EXTRA_MODE = "mode";
+    public static final String EXTRA_RESULT_CODE = "resultCode";
+    public static final String EXTRA_RESULT_DATA = "resultData";
 
     private static final String TAG = "KidGuardCameraService";
-    private static final String CHANNEL_ID = "camera_stream";
+    private static final String CHANNEL_ID = "active_stream";
     private static final int NOTIFICATION_ID = 4103;
+    private static final long SIGNAL_POLL_MS = 1200;
+    private static boolean peerConnectionFactoryInitialized;
+
+    private final ExecutorService signalingExecutor = Executors.newSingleThreadExecutor();
+    private final Handler mainHandler = new Handler();
+    private final Set<String> receivedCandidates = new HashSet<>();
+    private final AtomicLong candidateSequence = new AtomicLong();
+    private String code;
+    private String mode;
+    private String cameraFacing;
+    private String uid;
+    private volatile boolean stopped;
+    private volatile boolean starting;
+    private volatile boolean remoteDescriptionSet;
+    private String lastCommandId = "";
+    private FirebaseRtdbRestClient database;
+    private PeerConnectionFactory factory;
+    private volatile PeerConnection peerConnection;
+    private EglBase eglBase;
+    private SurfaceTextureHelper textureHelper;
+    private volatile VideoCapturer capturer;
+    private VideoSource videoSource;
+    private AudioSource audioSource;
+    private VideoTrack videoTrack;
+    private AudioTrack audioTrack;
+    private MediaProjection.Callback projectionCallback;
+    private Runnable signalingPoll;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            sendStatus("stop_requested");
-            stopForeground(true);
+            stopStreaming("stopped");
+            return START_NOT_STICKY;
+        }
+        if (intent != null && ACTION_SWITCH_CAMERA.equals(intent.getAction())) {
+            String requestedFacing = intent.getStringExtra(EXTRA_CAMERA_FACING);
+            signalingExecutor.execute(() -> switchCamera(requestedFacing));
+            return START_NOT_STICKY;
+        }
+        if (intent == null || !ACTION_START.equals(intent.getAction())) return START_NOT_STICKY;
+        if (!stopped && (starting || peerConnection != null)) {
+            sendStatus(starting ? "starting" : "started", null);
+            return START_NOT_STICKY;
+        }
+
+        stopped = false;
+        remoteDescriptionSet = false;
+        receivedCandidates.clear();
+        lastCommandId = "";
+        code = intent.getStringExtra(EXTRA_CODE);
+        uid = intent.getStringExtra(EXTRA_UID);
+        mode = intent.getStringExtra(EXTRA_MODE);
+        cameraFacing = intent.getStringExtra(EXTRA_CAMERA_FACING);
+        String refreshToken = intent.getStringExtra(EXTRA_REFRESH_TOKEN);
+        String apiKey = intent.getStringExtra(EXTRA_API_KEY);
+        String databaseUrl = intent.getStringExtra(EXTRA_DATABASE_URL);
+        String iceServers = intent.getStringExtra(EXTRA_ICE_SERVERS);
+
+        if (code == null || !code.matches("[A-Z0-9-]{4,64}") || uid == null ||
+                refreshToken == null || apiKey == null ||
+                databaseUrl == null || iceServers == null) {
+            sendStatus("error", "Missing authenticated stream configuration.");
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        if (!"screen".equals(mode) && !"camera".equals(mode)) {
+            sendStatus("error", "Unsupported native stream mode.");
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        if ("screen".equals(mode) && getResultData(intent) == null) {
+            sendStatus("error", "Screen capture consent data is unavailable.");
             stopSelf(startId);
             return START_NOT_STICKY;
         }
@@ -39,31 +148,421 @@ public class CameraForegroundService extends Service {
             createNotificationChannel();
             Notification notification = buildNotification();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                );
+                int serviceType = "screen".equals(mode)
+                        ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                        : ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA |
+                          ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                startForeground(NOTIFICATION_ID, notification, serviceType);
             } else {
                 startForeground(NOTIFICATION_ID, notification);
             }
-            sendStatus("started");
         } catch (RuntimeException error) {
-            Log.e(TAG, "Unable to start camera foreground service.", error);
-            sendStatus("error");
+            Log.e(TAG, "Unable to start the visible streaming service.", error);
+            sendStatus("error", "Unable to start the foreground notification.");
             stopSelf(startId);
+            return START_NOT_STICKY;
         }
+
+        try {
+            database = new FirebaseRtdbRestClient(apiKey, databaseUrl, refreshToken, uid);
+        } catch (IllegalArgumentException error) {
+            sendStatus("error", error.getMessage());
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        starting = true;
+        signalingExecutor.execute(() -> startStreaming(intent));
         return START_NOT_STICKY;
+    }
+
+    private Intent getResultData(Intent intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent.class);
+        }
+        return intent.getParcelableExtra(EXTRA_RESULT_DATA);
+    }
+
+    private synchronized void startStreaming(Intent intent) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                if (checkSelfPermission(android.Manifest.permission.CAMERA) !=
+                        android.content.pm.PackageManager.PERMISSION_GRANTED ||
+                    (!"screen".equals(mode) &&
+                     checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
+                        android.content.pm.PackageManager.PERMISSION_GRANTED)) {
+                    throw new IllegalStateException("Camera and microphone permissions are required.");
+                }
+            }
+            initializePeerConnectionFactory();
+            eglBase = EglBase.create();
+            textureHelper = SurfaceTextureHelper.create("KidGuardCapture", eglBase.getEglBaseContext());
+            videoSource = factory.createVideoSource(false);
+            capturer = createCapturer(intent);
+            if (capturer == null) throw new IllegalStateException("No supported Android media capturer was found.");
+            capturer.initialize(textureHelper, getApplicationContext(), videoSource.getCapturerObserver());
+            capturer.startCapture(1280, 720, 20);
+
+            List<PeerConnection.IceServer> servers = parseIceServers(intent.getStringExtra(EXTRA_ICE_SERVERS));
+            PeerConnection.RTCConfiguration config = new PeerConnection.RTCConfiguration(servers);
+            config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
+            config.iceTransportsType = PeerConnection.IceTransportsType.ALL;
+            peerConnection = factory.createPeerConnection(config, new PeerConnection.Observer() {
+                @Override public void onSignalingChange(PeerConnection.SignalingState state) {}
+                @Override public void onIceConnectionChange(PeerConnection.IceConnectionState state) {
+                    sendStatus(state == PeerConnection.IceConnectionState.CONNECTED ||
+                            state == PeerConnection.IceConnectionState.COMPLETED ? "connected" : "connecting", null);
+                }
+                @Override public void onStandardizedIceConnectionChange(PeerConnection.IceConnectionState state) {}
+                @Override public void onConnectionChange(PeerConnection.PeerConnectionState state) {}
+                @Override public void onIceConnectionReceivingChange(boolean receiving) {}
+                @Override public void onIceGatheringChange(PeerConnection.IceGatheringState state) {}
+                @Override public void onIceCandidate(IceCandidate candidate) {
+                    signalingExecutor.execute(() -> publishCandidate(candidate));
+                }
+                @Override public void onIceCandidatesRemoved(IceCandidate[] candidates) {}
+                @Override public void onAddStream(org.webrtc.MediaStream stream) {}
+                @Override public void onRemoveStream(org.webrtc.MediaStream stream) {}
+                @Override public void onDataChannel(org.webrtc.DataChannel channel) {}
+                @Override public void onRenegotiationNeeded() {}
+                @Override public void onAddTrack(org.webrtc.RtpReceiver receiver, org.webrtc.MediaStream[] streams) {}
+            });
+            if (peerConnection == null) throw new IllegalStateException("WebRTC peer connection could not be created.");
+
+            videoTrack = factory.createVideoTrack("kidguard-video", videoSource);
+            peerConnection.addTrack(videoTrack, Collections.singletonList("kidguard-stream"));
+            if (!"screen".equals(mode)) {
+                audioSource = factory.createAudioSource(new MediaConstraints());
+                audioTrack = factory.createAudioTrack("kidguard-audio", audioSource);
+                peerConnection.addTrack(audioTrack, Collections.singletonList("kidguard-stream"));
+            }
+            setVideoBitrate();
+            JSONObject initialState = new JSONObject();
+            initialState.put("status", "active");
+            initialState.put("mode", mode);
+            initialState.put("startedAt", System.currentTimeMillis());
+            database.patch(streamPath(), initialState);
+            sendStatus("started", null);
+
+            peerConnection.createOffer(new SdpObserver() {
+                @Override public void onCreateSuccess(SessionDescription offer) {
+                    peerConnection.setLocalDescription(new SdpObserver() {
+                        @Override public void onCreateSuccess(SessionDescription sdp) {}
+                        @Override public void onSetSuccess() {
+                            signalingExecutor.execute(() -> publishOffer(offer));
+                        }
+                        @Override public void onCreateFailure(String error) { fail(error); }
+                        @Override public void onSetFailure(String error) { fail(error); }
+                    }, offer);
+                }
+                @Override public void onSetSuccess() {}
+                @Override public void onCreateFailure(String error) { fail(error); }
+                @Override public void onSetFailure(String error) { fail(error); }
+            }, new MediaConstraints());
+            scheduleSignalingPoll();
+        } catch (Exception error) {
+            Log.e(TAG, "Native WebRTC startup failed.", error);
+            fail(error.getMessage());
+        } finally {
+            starting = false;
+        }
+    }
+
+    private synchronized void initializePeerConnectionFactory() {
+        if (factory != null) return;
+        if (!peerConnectionFactoryInitialized) {
+            synchronized (CameraForegroundService.class) {
+                if (!peerConnectionFactoryInitialized) {
+                    PeerConnectionFactory.initialize(
+                            PeerConnectionFactory.InitializationOptions.builder(getApplicationContext())
+                                    .createInitializationOptions());
+                    peerConnectionFactoryInitialized = true;
+                }
+            }
+        }
+        factory = PeerConnectionFactory.builder()
+                .setVideoEncoderFactory(new DefaultVideoEncoderFactory(eglBase.getEglBaseContext(), true, true))
+                .setVideoDecoderFactory(new DefaultVideoDecoderFactory(eglBase.getEglBaseContext()))
+                .createPeerConnectionFactory();
+    }
+
+    private VideoCapturer createCapturer(Intent intent) {
+        if ("screen".equals(mode)) {
+            Intent resultData = getResultData(intent);
+            projectionCallback = new MediaProjection.Callback() {
+                @Override public void onStop() {
+                    sendStatus("stopped", "Screen sharing permission was revoked.");
+                    stopStreaming("stopped");
+                }
+            };
+            return new ScreenCapturerAndroid(resultData, projectionCallback);
+        }
+
+        CameraEnumerator enumerator = new Camera2Enumerator(this);
+        String[] devices = enumerator.getDeviceNames();
+        boolean front = "front".equals(cameraFacing) || "user".equals(cameraFacing);
+        for (String device : devices) {
+            if (front == enumerator.isFrontFacing(device)) {
+                VideoCapturer camera = enumerator.createCapturer(device, null);
+                if (camera != null) return camera;
+            }
+        }
+        for (String device : devices) {
+            VideoCapturer camera = enumerator.createCapturer(device, null);
+            if (camera != null) return camera;
+        }
+        return null;
+    }
+
+    private List<PeerConnection.IceServer> parseIceServers(String json) throws Exception {
+        List<PeerConnection.IceServer> result = new ArrayList<>();
+        JSONArray servers = new JSONArray(json);
+        for (int i = 0; i < servers.length(); i++) {
+            JSONObject server = servers.getJSONObject(i);
+            Object urlsValue = server.opt("urls");
+            JSONArray urls = urlsValue instanceof JSONArray ? (JSONArray) urlsValue : new JSONArray().put(urlsValue);
+            String username = server.optString("username", "");
+            String credential = server.optString("credential", "");
+            for (int j = 0; j < urls.length(); j++) {
+                String url = urls.optString(j, "");
+                if (url.isEmpty()) continue;
+                PeerConnection.IceServer.Builder builder = PeerConnection.IceServer.builder(url);
+                if (!username.isEmpty()) builder.setUsername(username);
+                if (!credential.isEmpty()) builder.setPassword(credential);
+                result.add(builder.createIceServer());
+            }
+        }
+        if (result.isEmpty()) {
+            result.add(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer());
+        }
+        return result;
+    }
+
+    private void setVideoBitrate() {
+        for (org.webrtc.RtpSender sender : peerConnection.getSenders()) {
+            if (sender.track() == null || !"video".equals(sender.track().kind())) continue;
+            RtpParameters parameters = sender.getParameters();
+            if (!parameters.encodings.isEmpty()) {
+                parameters.encodings.get(0).maxBitrateBps = "screen".equals(mode) ? 1_000_000 : 250_000;
+                sender.setParameters(parameters);
+            }
+        }
+    }
+
+    private void publishOffer(SessionDescription offer) {
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("type", offer.type.canonicalForm());
+            payload.put("sdp", offer.description);
+            payload.put("initiator", uid);
+            payload.put("timestamp", System.currentTimeMillis());
+            JSONObject update = new JSONObject();
+            update.put("offer", payload);
+            update.put("answer", JSONObject.NULL);
+            update.put("childCandidates", JSONObject.NULL);
+            update.put("status", "active");
+            database.patch(streamPath(), update);
+        } catch (Exception error) {
+            fail("Unable to publish the WebRTC offer.");
+        }
+    }
+
+    private void publishCandidate(IceCandidate candidate) {
+        if (stopped || database == null) return;
+        try {
+            JSONObject value = new JSONObject();
+            value.put("candidate", candidate.sdp);
+            value.put("sdpMid", candidate.sdpMid);
+            value.put("sdpMLineIndex", candidate.sdpMLineIndex);
+            database.put(streamPath() + "/childCandidates/" +
+                    (System.currentTimeMillis() + candidateSequence.incrementAndGet()), value);
+        } catch (Exception error) {
+            Log.e(TAG, "Could not publish a WebRTC ICE candidate.", error);
+        }
+    }
+
+    private void scheduleSignalingPoll() {
+        signalingPoll = () -> signalingExecutor.execute(this::pollSignaling);
+        mainHandler.postDelayed(signalingPoll, SIGNAL_POLL_MS);
+    }
+
+    private void pollSignaling() {
+        if (stopped || database == null || peerConnection == null) return;
+        try {
+            JSONObject stream = database.get(streamPath());
+            if (stream != null) {
+                JSONObject answer = stream.optJSONObject("answer");
+                if (!remoteDescriptionSet && answer != null && answer.has("sdp")) {
+                    String type = answer.optString("type", "answer");
+                    SessionDescription.Type sdpType = SessionDescription.Type.fromCanonicalForm(type);
+                    SessionDescription remote = new SessionDescription(sdpType, answer.getString("sdp"));
+                    peerConnection.setRemoteDescription(new SdpObserver() {
+                        @Override public void onCreateSuccess(SessionDescription sdp) {}
+                        @Override public void onSetSuccess() { remoteDescriptionSet = true; }
+                        @Override public void onCreateFailure(String error) { fail(error); }
+                        @Override public void onSetFailure(String error) { fail(error); }
+                    }, remote);
+                }
+                JSONObject candidates = stream.optJSONObject("parentCandidates");
+                if (candidates != null && remoteDescriptionSet) {
+                    for (java.util.Iterator<String> keys = candidates.keys(); keys.hasNext();) {
+                        String key = keys.next();
+                        if (!receivedCandidates.add(key)) continue;
+                        JSONObject item = candidates.optJSONObject(key);
+                        if (item == null) continue;
+                        peerConnection.addIceCandidate(new IceCandidate(
+                                item.optString("sdpMid", null),
+                                item.optInt("sdpMLineIndex"),
+                                item.optString("candidate", "")));
+                    }
+                }
+            }
+
+            JSONObject command = database.get("devices/" + code + "/control");
+            if (command != null) {
+                String name = command.optString("cmd", command.optString("command", ""));
+                String commandId = command.optString("commandId", command.optString("id", ""));
+                boolean unacknowledged = !command.optBoolean("acknowledged", true) ||
+                        !command.optBoolean("ack", true);
+                if (!commandId.isEmpty() && !commandId.equals(lastCommandId) && unacknowledged) {
+                    lastCommandId = commandId;
+                    JSONObject ack = new JSONObject();
+                    ack.put("acknowledged", true);
+                    ack.put("ack", true);
+                    ack.put("executedAt", System.currentTimeMillis());
+                    database.patch("devices/" + code + "/control", ack);
+                    if ("stopStream".equalsIgnoreCase(name) || "stopScreenShare".equalsIgnoreCase(name)) {
+                        stopStreaming("stopped");
+                        return;
+                    }
+                    if ("switchCamera".equalsIgnoreCase(name)) {
+                        switchCamera(command.optString("cameraFacing", cameraFacing));
+                    }
+                    if ("startStream".equalsIgnoreCase(name) || "startCamera".equalsIgnoreCase(name)) {
+                        restartOfferIfDisconnected();
+                    }
+                }
+            }
+        } catch (Exception error) {
+            Log.e(TAG, "Native WebRTC signaling poll failed.", error);
+            sendStatus("signaling_error", "RTDB signaling temporarily failed.");
+        }
+        if (!stopped) scheduleSignalingPoll();
+    }
+
+    private void restartOfferIfDisconnected() {
+        PeerConnection connection = peerConnection;
+        if (connection == null || connection.iceConnectionState() == PeerConnection.IceConnectionState.CONNECTED ||
+                connection.iceConnectionState() == PeerConnection.IceConnectionState.COMPLETED) return;
+        if (connection.signalingState() != PeerConnection.SignalingState.STABLE) return;
+
+        remoteDescriptionSet = false;
+        receivedCandidates.clear();
+        MediaConstraints constraints = new MediaConstraints();
+        constraints.mandatory.add(new MediaConstraints.KeyValuePair("IceRestart", "true"));
+        connection.createOffer(new SdpObserver() {
+            @Override public void onCreateSuccess(SessionDescription offer) {
+                connection.setLocalDescription(new SdpObserver() {
+                    @Override public void onCreateSuccess(SessionDescription sdp) {}
+                    @Override public void onSetSuccess() {
+                        signalingExecutor.execute(() -> publishOffer(offer));
+                    }
+                    @Override public void onCreateFailure(String error) { fail(error); }
+                    @Override public void onSetFailure(String error) { fail(error); }
+                }, offer);
+            }
+            @Override public void onSetSuccess() {}
+            @Override public void onCreateFailure(String error) { fail(error); }
+            @Override public void onSetFailure(String error) { fail(error); }
+        }, constraints);
+    }
+
+    private void switchCamera(String requestedFacing) {
+        if (!(capturer instanceof CameraVideoCapturer) || stopped) return;
+        boolean useFront = "front".equals(requestedFacing) || "user".equals(requestedFacing);
+        String normalized = useFront ? "front" : "back";
+        if (normalized.equals(cameraFacing)) return;
+        try {
+            ((CameraVideoCapturer) capturer).switchCamera(new CameraVideoCapturer.CameraSwitchHandler() {
+                @Override public void onCameraSwitchDone(boolean isFrontCamera) {
+                    cameraFacing = isFrontCamera ? "front" : "back";
+                }
+                @Override public void onCameraSwitchError(String errorDescription) {
+                    sendStatus("error", "Unable to switch camera: " + errorDescription);
+                }
+            }, normalized.equals("front") ? findFacingCamera(true) : findFacingCamera(false));
+        } catch (Exception error) {
+            sendStatus("error", "Unable to switch camera.");
+        }
+    }
+
+    private String findFacingCamera(boolean front) {
+        CameraEnumerator enumerator = new Camera2Enumerator(this);
+        for (String name : enumerator.getDeviceNames()) {
+            if (front == enumerator.isFrontFacing(name)) return name;
+        }
+        return null;
+    }
+
+    private String streamPath() {
+        return "devices/" + code + ( "screen".equals(mode) ? "/screen" : "/stream");
+    }
+
+    private void fail(String message) {
+        sendStatus("error", message == null ? "Native streaming failed." : message);
+        stopStreaming("error");
+    }
+
+    private synchronized void stopStreaming(String finalStatus) {
+        if (stopped) return;
+        stopped = true;
+        starting = false;
+        if (signalingPoll != null) mainHandler.removeCallbacks(signalingPoll);
+        try {
+            if (database != null && code != null && mode != null) {
+                JSONObject status = new JSONObject();
+                status.put("status", finalStatus);
+                status.put("stoppedAt", System.currentTimeMillis());
+                FirebaseRtdbRestClient client = database;
+                String path = streamPath();
+                signalingExecutor.execute(() -> {
+                    try { client.patch(path, status); }
+                    catch (Exception error) { Log.e(TAG, "Unable to update stream stop status.", error); }
+                    finally { client.clearCredentials(); }
+                });
+            }
+        } catch (Exception error) {
+            Log.e(TAG, "Unable to prepare stream stop update.", error);
+        }
+        if (peerConnection != null) {
+            peerConnection.close();
+            peerConnection.dispose();
+            peerConnection = null;
+        }
+        try {
+            if (capturer != null) {
+                capturer.stopCapture();
+                capturer.dispose();
+                capturer = null;
+            }
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+        }
+        if (videoTrack != null) { videoTrack.dispose(); videoTrack = null; }
+        if (audioTrack != null) { audioTrack.dispose(); audioTrack = null; }
+        if (videoSource != null) { videoSource.dispose(); videoSource = null; }
+        if (audioSource != null) { audioSource.dispose(); audioSource = null; }
+        if (textureHelper != null) { textureHelper.dispose(); textureHelper = null; }
+        if (eglBase != null) { eglBase.release(); eglBase = null; }
+        stopForeground(true);
+        sendStatus(finalStatus, null);
+        stopSelf();
     }
 
     private void createNotificationChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         NotificationChannel channel = new NotificationChannel(
-            CHANNEL_ID,
-            "Active camera stream",
-            NotificationManager.IMPORTANCE_LOW
-        );
-        channel.setDescription("Shows while the camera and microphone stream is active.");
+                CHANNEL_ID, "Active KidGuard stream", NotificationManager.IMPORTANCE_LOW);
+        channel.setDescription("Shows while camera or screen sharing is active.");
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager != null) manager.createNotificationChannel(channel);
     }
@@ -71,46 +570,50 @@ public class CameraForegroundService extends Service {
     private Notification buildNotification() {
         Intent stopIntent = new Intent(this, CameraForegroundService.class);
         stopIntent.setAction(ACTION_STOP);
-        int stopFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) stopFlags |= PendingIntent.FLAG_IMMUTABLE;
-        PendingIntent stopPendingIntent =
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                ? PendingIntent.getForegroundService(this, 0, stopIntent, stopFlags)
-                : PendingIntent.getService(this, 0, stopIntent, stopFlags);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+        PendingIntent stop = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? PendingIntent.getForegroundService(this, 0, stopIntent, flags)
+                : PendingIntent.getService(this, 0, stopIntent, flags);
 
         Intent openIntent = new Intent(this, MainActivity.class);
-        int openFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) openFlags |= PendingIntent.FLAG_IMMUTABLE;
-        PendingIntent contentPendingIntent = PendingIntent.getActivity(this, 1, openIntent, openFlags);
-
+        PendingIntent open = PendingIntent.getActivity(this, 1, openIntent, flags);
+        boolean screen = "screen".equals(mode);
         return new NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher)
-            .setContentTitle("Camera stream is active")
-            .setContentText("KidGuard camera and microphone are in use.")
-            .setContentIntent(contentPendingIntent)
-            .setOngoing(true)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .addAction(0, "Stop stream", stopPendingIntent)
-            .build();
+                .setSmallIcon(R.drawable.ic_launcher)
+                .setContentTitle(screen ? "Screen sharing is active" : "Camera stream is active")
+                .setContentText(screen
+                        ? "KidGuard is sharing this screen. Tap Stop to end."
+                        : "KidGuard camera and microphone are in use. Tap Stop to end.")
+                .setContentIntent(open)
+                .setOngoing(true)
+                .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                .addAction(0, "Stop stream", stop)
+                .build();
     }
 
-    private void sendStatus(String status) {
+    private void sendStatus(String status, String message) {
         Intent event = new Intent(ACTION_EVENT);
         event.setPackage(getPackageName());
         event.putExtra(EXTRA_STATUS, status);
+        if (message != null) event.putExtra("message", message);
         sendBroadcast(event);
     }
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        sendStatus("task_removed");
-        stopForeground(true);
-        stopSelf();
+        sendStatus("task_removed", null);
         super.onTaskRemoved(rootIntent);
     }
 
     @Override
     public void onDestroy() {
+        if (!stopped) stopStreaming("stopped");
+        signalingExecutor.shutdown();
+        if (factory != null) {
+            factory.dispose();
+            factory = null;
+        }
         super.onDestroy();
     }
 
