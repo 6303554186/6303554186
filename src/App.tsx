@@ -397,17 +397,31 @@ const AppContent: React.FC = () => {
 
   // Streaming & Hardware Refs
   const [screenMirrorActive, setScreenMirrorActive] = useState<boolean>(false);
+  const [screenSessionRequest, setScreenSessionRequest] = useState(0);
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const stopCachedScreenStream = () => {
+    const stream = screenStreamRef.current;
+    if (!stream) return;
+    stream.getTracks().forEach((track) => {
+      try {
+        track.onended = null;
+        track.stop();
+      } catch {}
+    });
+    screenStreamRef.current = null;
+  };
   const screenFps = 12;
   const [cameraStreamActive, setCameraStreamActive] = useState<boolean>(false);
   const [cameraFacing, setCameraFacing] = useState<'environment' | 'user'>('environment');
+  const cameraFacingRef = useRef(cameraFacing);
   const [audioStreamActive, setAudioStreamActive] = useState<boolean>(false);
   const [audioSignalingStatus, setAudioSignalingStatus] = useState<string>('');
 
-  const childVideoPreviewRef = useRef<HTMLVideoElement>(null);
-  const childScreenPreviewRef = useRef<HTMLVideoElement>(null);
   const cameraPeerRef = useRef<RTCPeerConnection | null>(null);
   const cameraVideoSenderRef = useRef<RTCRtpSender | null>(null);
   const childCameraStreamRef = useRef<MediaStream | null>(null);
+  const cameraSessionCleanupRef = useRef<(() => void) | null>(null);
+  const cameraStartRequestedRef = useRef(false);
   const isSwitchingCameraRef = useRef<boolean>(false);
 
   const childAudioStreamRef = useRef<MediaStream | null>(null);
@@ -435,6 +449,46 @@ const AppContent: React.FC = () => {
       syncDeviceName(pairingCode, deviceModel).catch(() => {});
     }
   }, [selectedRole, pairingCode, deviceModel]);
+
+  useEffect(() => {
+    if (selectedRole !== 'child' || !navigator.wakeLock) return;
+
+    let active = true;
+    let wakeLock: WakeLockSentinel | null = null;
+    let wakeLockRequest: Promise<WakeLockSentinel> | null = null;
+
+    const requestWakeLock = async () => {
+      if (document.visibilityState !== 'visible' || wakeLock || wakeLockRequest) return;
+      wakeLockRequest = navigator.wakeLock.request('screen');
+      try {
+        const sentinel = await wakeLockRequest;
+        if (!active || document.visibilityState !== 'visible') {
+          await sentinel.release();
+          return;
+        }
+        wakeLock = sentinel;
+        sentinel.addEventListener('release', () => {
+          if (wakeLock === sentinel) wakeLock = null;
+        });
+      } catch (error) {
+        if (active) console.warn('Unable to acquire screen wake lock:', error);
+      } finally {
+        wakeLockRequest = null;
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void requestWakeLock();
+    };
+
+    void requestWakeLock();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (wakeLock && !wakeLock.released) void wakeLock.release();
+    };
+  }, [selectedRole]);
 
   const guardian = useMemo(
     () => ({
@@ -740,6 +794,8 @@ const AppContent: React.FC = () => {
   // Fast Camera Switch with replaceTrack & Error Rollback
   // ----------------------------------------------------
   const cleanupCameraHardware = useCallback(() => {
+    cameraSessionCleanupRef.current?.();
+    cameraSessionCleanupRef.current = null;
     if (childCameraStreamRef.current) {
       childCameraStreamRef.current.getTracks().forEach((track) => track.stop());
       childCameraStreamRef.current = null;
@@ -756,84 +812,67 @@ const AppContent: React.FC = () => {
       if (isSwitchingCameraRef.current) return;
       isSwitchingCameraRef.current = true;
 
-      const previousFacing: 'environment' | 'user' = cameraFacing;
+      const previousFacing = cameraFacingRef.current;
       const nextFacing: 'environment' | 'user' =
         targetFacing || (previousFacing === 'environment' ? 'user' : 'environment');
 
-      setCameraFacing(nextFacing);
       setChildStreamStatus(`Switching to ${nextFacing === 'user' ? 'Front' : 'Back'} camera…`);
-
-      if (!navigator.mediaDevices?.getUserMedia) {
-        setCameraFacing(previousFacing);
-        showToast('Camera API unavailable');
-        isSwitchingCameraRef.current = false;
-        return;
-      }
-
+      let nextStream: MediaStream | null = null;
       try {
-        const nextStream = await navigator.mediaDevices.getUserMedia({
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error('Camera API unavailable');
+        }
+
+        nextStream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: { ideal: nextFacing } },
           audio: false,
         });
-
         const nextVideoTrack = nextStream.getVideoTracks()[0];
         if (!nextVideoTrack) {
-          nextStream.getTracks().forEach((t) => t.stop());
           throw new Error('No video track found on selected camera');
         }
 
-        const existingAudioTracks = childCameraStreamRef.current?.getAudioTracks() || [];
-        existingAudioTracks.forEach((audioTrack) => {
-          nextStream.addTrack(audioTrack);
-        });
-
-        const videoSender =
-          cameraVideoSenderRef.current ||
-          cameraPeerRef.current?.getSenders().find((s) => s.track?.kind === 'video') ||
-          null;
-
-        if (videoSender) {
-          await videoSender.replaceTrack(nextVideoTrack);
-          cameraVideoSenderRef.current = videoSender;
+        const videoSender = cameraVideoSenderRef.current;
+        if (!videoSender) {
+          throw new Error('Camera stream is not ready to switch lenses');
         }
+        const previousStream = childCameraStreamRef.current;
+        const audioTracks = previousStream?.getAudioTracks() || [];
+        const nextCameraStream = new MediaStream([...audioTracks, nextVideoTrack]);
+        await videoSender.replaceTrack(nextVideoTrack);
+        childCameraStreamRef.current = nextCameraStream;
+        previousStream?.getVideoTracks().forEach((track) => track.stop());
+        nextStream = null;
 
-        if (childVideoPreviewRef.current) {
-          childVideoPreviewRef.current.srcObject = nextStream;
-        }
-
-        if (childCameraStreamRef.current) {
-          childCameraStreamRef.current.getVideoTracks().forEach((track) => track.stop());
-        }
-        childCameraStreamRef.current = nextStream;
-
+        cameraFacingRef.current = nextFacing;
+        setCameraFacing(nextFacing);
         if (database && pairingCode) {
-          await update(ref(database, `devices/${pairingCode}/stream`), {
-            cameraFacing: nextFacing === 'user' ? 'front' : 'back',
-            updatedAt: Date.now(),
-          });
+          try {
+            await update(ref(database, `devices/${pairingCode}/stream`), {
+              cameraFacing: nextFacing === 'user' ? 'front' : 'back',
+              updatedAt: Date.now(),
+            });
+          } catch (error) {
+            const details = error instanceof Error ? error.message : 'Unknown error';
+            showToast(`Camera switched, but camera status could not be synced: ${details}`);
+          }
         }
-
         setChildStreamStatus(`Live (${nextFacing === 'user' ? 'Front Lens' : 'Back Lens'})`);
-        showToast(`Switched to ${nextFacing === 'user' ? 'Front' : 'Back'} Camera`);
       } catch (err: any) {
-        setCameraFacing(previousFacing);
-
+        nextStream?.getTracks().forEach((track) => track.stop());
         const friendly =
           err?.name === 'NotAllowedError'
             ? 'Camera access denied'
             : err?.name === 'OverconstrainedError'
             ? 'Requested lens not available on device'
             : err?.message || 'Switch failed';
-
-        setChildStreamStatus(
-          `Error: ${friendly} (Kept ${previousFacing === 'user' ? 'Front' : 'Back'} Lens)`
-        );
+        setChildStreamStatus(`Camera switch failed: ${friendly}`);
         showToast(`Camera Switch Error: ${friendly}`);
       } finally {
         isSwitchingCameraRef.current = false;
       }
     },
-    [cameraFacing, pairingCode, showToast]
+    [pairingCode, showToast]
   );
 
   // ----------------------------------------------------
@@ -910,26 +949,49 @@ const AppContent: React.FC = () => {
       if (!cmd) return;
 
       if (cmd === 'startScreenShare') {
+        cameraStartRequestedRef.current = false;
         setCameraStreamActive(false);
         setAudioStreamActive(false);
+        setChildScreenStatus('');
+        setScreenSessionRequest((request) => request + 1);
         setScreenMirrorActive(true);
         showToast('Parent started Screen Mirroring');
       } else if (cmd === 'stopScreenShare') {
         setScreenMirrorActive(false);
+        setChildScreenStatus('');
         await stopStreamNode(pairingCode).catch(() => {});
         showToast('Screen Mirroring stopped');
       } else if (cmd === 'startCamera' || cmd === 'startStream') {
         setAudioStreamActive(false);
         setScreenMirrorActive(false);
-        setCameraStreamActive(true);
-        showToast('Parent started Remote Camera stream');
+        const requestedFacing =
+          val.cameraFacing === 'front' || val.cameraFacing === 'user'
+            ? 'user'
+            : val.cameraFacing === 'back' || val.cameraFacing === 'environment'
+            ? 'environment'
+            : undefined;
+        if (cameraStartRequestedRef.current || cameraPeerRef.current) {
+          if (requestedFacing && requestedFacing !== cameraFacingRef.current && cameraVideoSenderRef.current) {
+            void handleSwitchCameraFast(requestedFacing);
+          }
+        } else {
+          cameraStartRequestedRef.current = true;
+          if (requestedFacing && requestedFacing !== cameraFacingRef.current) {
+            cameraFacingRef.current = requestedFacing;
+            setCameraFacing(requestedFacing);
+          }
+          setCameraStreamActive(true);
+          showToast('Parent started Remote Camera stream');
+        }
       } else if (cmd === 'stopStream') {
+        cameraStartRequestedRef.current = false;
         setCameraStreamActive(false);
         setAudioStreamActive(false);
         setScreenMirrorActive(false);
         await stopStreamNode(pairingCode).catch(() => {});
         showToast('Live stream stopped');
       } else if (cmd === 'startAudio') {
+        cameraStartRequestedRef.current = false;
         setCameraStreamActive(false);
         setScreenMirrorActive(false);
         setAudioStreamActive(true);
@@ -945,7 +1007,18 @@ const AppContent: React.FC = () => {
             : val.cameraFacing === 'back' || val.cameraFacing === 'environment'
             ? 'environment'
             : undefined;
-        void handleSwitchCameraFast(requestedFacing);
+        if (cameraVideoSenderRef.current) {
+          void handleSwitchCameraFast(requestedFacing);
+        } else if (requestedFacing) {
+          cameraFacingRef.current = requestedFacing;
+          setCameraFacing(requestedFacing);
+          setCameraStreamActive(true);
+        } else {
+          const nextFacing = cameraFacingRef.current === 'user' ? 'environment' : 'user';
+          cameraFacingRef.current = nextFacing;
+          setCameraFacing(nextFacing);
+          setCameraStreamActive(true);
+        }
       } else if (cmd === 'syncAppUsage') {
         void syncChildTelemetryRef.current?.(true);
         try {
@@ -1007,19 +1080,22 @@ const AppContent: React.FC = () => {
   // Child Camera WebRTC Session + Sender Binding
   useEffect(() => {
     if (selectedRole !== 'child' || !cameraStreamActive || !pairingCode) {
+      cameraStartRequestedRef.current = false;
       cleanupCameraHardware();
       return;
     }
 
     let active = true;
     let cleanupFn: (() => void) | null = null;
+    cameraStartRequestedRef.current = true;
 
     startChildWebRTCSession(pairingCode, {
       onStream: (stream) => {
-        childCameraStreamRef.current = stream;
-        if (active && childVideoPreviewRef.current) {
-          childVideoPreviewRef.current.srcObject = stream;
+        if (!active) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
         }
+        childCameraStreamRef.current = stream;
       },
       onStatusChange: (status) => {
         if (active) setChildStreamStatus(status);
@@ -1032,6 +1108,8 @@ const AppContent: React.FC = () => {
         setCameraStreamActive(false);
         cleanupCameraHardware();
       },
+      cameraFacing: cameraFacingRef.current,
+      isCancelled: () => !active,
     })
       .then((session: any) => {
         if (!active) {
@@ -1039,6 +1117,7 @@ const AppContent: React.FC = () => {
           return;
         }
         cleanupFn = session?.cleanup || null;
+        cameraSessionCleanupRef.current = cleanupFn;
         if (session?.peerConnection) {
           cameraPeerRef.current = session.peerConnection;
           const vSender = session.peerConnection.getSenders().find((s: RTCRtpSender) => s.track?.kind === 'video');
@@ -1054,7 +1133,11 @@ const AppContent: React.FC = () => {
 
     return () => {
       active = false;
+      cameraStartRequestedRef.current = false;
       cleanupFn?.();
+      if (cameraSessionCleanupRef.current === cleanupFn) {
+        cameraSessionCleanupRef.current = null;
+      }
       cleanupCameraHardware();
     };
   }, [selectedRole, cameraStreamActive, pairingCode, cleanupCameraHardware, showToast]);
@@ -1066,38 +1149,70 @@ const AppContent: React.FC = () => {
     let active = true;
     let cleanupFn: (() => void) | null = null;
 
-    startChildScreenShareSession(pairingCode, {
-      onStream: (stream) => {
-        if (active && childScreenPreviewRef.current) {
-          childScreenPreviewRef.current.srcObject = stream;
+    const runScreenSession = async () => {
+      let streamToUse = screenStreamRef.current;
+      const hasLiveVideo = streamToUse?.getVideoTracks().some((track) => track.readyState === 'live');
+
+      if (!hasLiveVideo) {
+        if (streamToUse) stopCachedScreenStream();
+        setChildScreenStatus('Requesting screen sharing access…');
+        if (!navigator.mediaDevices?.getDisplayMedia) {
+          throw new Error('Screen sharing is not supported in this browser.');
         }
-      },
-      onStatusChange: (status) => {
-        if (active) setChildScreenStatus(status);
-      },
-      onError: (err) => {
-        if (!active) return;
-        const friendly = err.name === 'NotAllowedError' ? 'Screen sharing denied' : err.message;
-        setChildScreenStatus(`Error: ${friendly}`);
-        showToast(`Screen Error: ${friendly}`);
-        setScreenMirrorActive(false);
-      },
-    })
-      .then((session) => {
-        if (active) cleanupFn = session.cleanup;
-        else session.cleanup();
-      })
-      .catch((err: any) => {
-        if (!active) return;
-        setChildScreenStatus(`Failed to start screen mirror: ${err.message}`);
-        setScreenMirrorActive(false);
+        try {
+          streamToUse = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+        } catch {
+          streamToUse = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+        }
+
+        const videoTrack = streamToUse.getVideoTracks()[0];
+        if (videoTrack) {
+          videoTrack.onended = () => {
+            if (screenStreamRef.current === streamToUse) stopCachedScreenStream();
+            setScreenMirrorActive(false);
+            setChildScreenStatus('Screen sharing stopped');
+          };
+        }
+        screenStreamRef.current = streamToUse;
+      }
+
+      if (!active || !streamToUse) return;
+
+      const session = await startChildScreenShareSession(pairingCode, {
+        existingStream: streamToUse,
+        onStream: () => {},
+        onStatusChange: (status) => {
+          if (active) setChildScreenStatus(status);
+        },
+        onError: (err) => {
+          if (!active) return;
+          const friendly = err.name === 'NotAllowedError' ? 'Screen sharing denied' : err.message;
+          setChildScreenStatus(`Error: ${friendly}`);
+          showToast(`Screen Error: ${friendly}`);
+          setScreenMirrorActive(false);
+        },
       });
+
+      if (!active) {
+        session.cleanup();
+        return;
+      }
+      cleanupFn = session.cleanup;
+    };
+
+    runScreenSession().catch((err: any) => {
+      if (!active) return;
+      const friendly = err?.name === 'NotAllowedError' ? 'Screen sharing denied' : err?.message || 'Failed to start screen mirror';
+      setChildScreenStatus(`Error: ${friendly}`);
+      showToast(`Screen Error: ${friendly}`);
+      setScreenMirrorActive(false);
+    });
 
     return () => {
       active = false;
       cleanupFn?.();
     };
-  }, [selectedRole, screenMirrorActive, pairingCode, showToast]);
+  }, [selectedRole, screenMirrorActive, screenSessionRequest, pairingCode, showToast]);
 
   // Hardware Geolocation Listener
   useEffect(() => {
@@ -1194,6 +1309,8 @@ const AppContent: React.FC = () => {
   const handleSignOut = async () => {
     cleanupAudioWebRTC();
     cleanupCameraHardware();
+    stopCachedScreenStream();
+    setScreenMirrorActive(false);
     await fbSignOut();
     setCurrentUser(null);
     setIsAuthenticated(false);
@@ -1214,6 +1331,7 @@ const AppContent: React.FC = () => {
   const handleSwitchRole = () => {
     cleanupAudioWebRTC();
     cleanupCameraHardware();
+    stopCachedScreenStream();
     setAudioStreamActive(false);
     setCameraStreamActive(false);
     setScreenMirrorActive(false);
@@ -1740,15 +1858,8 @@ const AppContent: React.FC = () => {
                     <p className="text-[11px] text-[#71807B] mt-0.5">
                       MediaProjection foreground capture to /devices/{pairingCode}/screen
                     </p>
-                    {screenMirrorActive && (
-                      <div className="mt-3 relative rounded-xl overflow-hidden bg-black aspect-video border border-indigo-500/30">
-                        <video ref={childScreenPreviewRef} autoPlay playsInline muted className="w-full h-full object-cover" />
-                        {childScreenStatus && (
-                          <div className="absolute bottom-0 inset-x-0 bg-black/60 p-1.5 text-[9px] text-white text-center">
-                            {childScreenStatus}
-                          </div>
-                        )}
-                      </div>
+                    {childScreenStatus && (
+                      <p className="mt-2 text-[10px] text-[#71807B]">{childScreenStatus}</p>
                     )}
                   </div>
                 </div>
@@ -1777,15 +1888,8 @@ const AppContent: React.FC = () => {
                     <p className="text-[11px] text-[#71807B] mt-0.5">
                       Live WebRTC camera stream linked to /devices/{pairingCode}/stream
                     </p>
-                    {cameraStreamActive && (
-                      <div className="mt-3 relative rounded-xl overflow-hidden bg-black aspect-video border border-emerald-500/30">
-                        <video ref={childVideoPreviewRef} autoPlay playsInline muted className="w-full h-full object-cover" />
-                        {childStreamStatus && (
-                          <div className="absolute bottom-0 inset-x-0 bg-black/60 p-1.5 text-[9px] text-white text-center">
-                            {childStreamStatus}
-                          </div>
-                        )}
-                      </div>
+                    {cameraStreamActive && childStreamStatus && (
+                      <p className="mt-2 text-[10px] text-[#71807B]">{childStreamStatus}</p>
                     )}
                   </div>
                 </div>

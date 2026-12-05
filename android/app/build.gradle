@@ -29,6 +29,10 @@ android {
     compileSdk 34
     ndkVersion flutter.ndkVersion
 
+    buildFeatures {
+        buildConfig true
+    }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
@@ -49,6 +53,8 @@ android {
         targetSdk 34
         versionCode flutterVersionCode.toInteger()
         versionName flutterVersionName
+        def meteredApiKey = localProperties.getProperty('metered.apiKey', '')
+        buildConfigField "String", "METERED_API_KEY", "\"${meteredApiKey.replace('\\', '\\\\').replace('"', '\\\"')}\""
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }

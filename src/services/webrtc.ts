@@ -1,33 +1,73 @@
-
-
 import {
-  database,
-  norm,
-  sendCmd,
-  startStreamNode,
-  sendSDP,
-  watchSDP,
-  addIce,
-  watchIce,
-  stopStreamNode,
-  sanitizeForRTDB,
+  database, norm, sendCmd, startStreamNode, sendSDP, watchSDP, addIce, watchIce, stopStreamNode, sanitizeForRTDB,
 } from './firebase';
-import { ref, get, onValue, off, update, DataSnapshot } from 'firebase/database';
+import { ref, get, onValue, update, DataSnapshot } from 'firebase/database';
 import { acquireAndConfigureMediaStream } from './mediaStreamPipeline';
 
+const FALLBACK_ICE_SERVERS: RTCIceServer[] = [
+  { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+];
+const ICE_SERVERS_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedIceServers: { expiresAt: number; servers: RTCIceServer[] } | null = null;
+let iceServersRequest: Promise<RTCIceServer[]> | null = null;
+const parentSessionGenerations = new Map<string, number>();
+let nextParentSessionGeneration = 0;
+
 export const peerConfiguration: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-  ],
+  iceServers: [...FALLBACK_ICE_SERVERS],
   bundlePolicy: 'max-bundle',
   rtcpMuxPolicy: 'require',
   iceCandidatePoolSize: 2,
 };
 
-const normalizeCode = (raw: string) =>
-  norm(raw).replace(/^DEV_|^CHILD_/i, '');
+export const fetchCombinedIceServers = async (): Promise<RTCIceServer[]> => {
+  const now = Date.now();
+  if (cachedIceServers && cachedIceServers.expiresAt > now) {
+    return cachedIceServers.servers;
+  }
+  if (iceServersRequest) return iceServersRequest;
 
+  const apiKey = import.meta.env.VITE_METERED_API_KEY as string | undefined;
+  if (!apiKey) return FALLBACK_ICE_SERVERS;
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 2000);
+  iceServersRequest = (async () => {
+    try {
+      const response = await fetch(
+        `https://kidguard-webrtc.metered.live/api/v1/turn/credentials?apiKey=${encodeURIComponent(apiKey)}`,
+        { signal: controller.signal }
+      );
+      if (response.ok) {
+        const fetched: unknown = await response.json();
+        if (Array.isArray(fetched) && fetched.length > 0) {
+          const servers = [...FALLBACK_ICE_SERVERS, ...(fetched as RTCIceServer[])];
+          cachedIceServers = { expiresAt: Date.now() + ICE_SERVERS_CACHE_TTL_MS, servers };
+          return servers;
+        }
+      }
+    } catch {
+      // Continue with STUN fallback.
+    } finally {
+      window.clearTimeout(timer);
+      iceServersRequest = null;
+    }
+
+    return FALLBACK_ICE_SERVERS;
+  })();
+  return iceServersRequest;
+};
+
+export const getPeerConfiguration = async (): Promise<RTCConfiguration> => {
+  return {
+    iceServers: await fetchCombinedIceServers(),
+    bundlePolicy: 'max-bundle',
+    rtcpMuxPolicy: 'require',
+    iceCandidatePoolSize: 2,
+  };
+};
+
+const normalizeCode = (raw: string) => norm(raw).replace(/^DEV_|^CHILD_/i, '');
 export type WebRTCStreamMode = 'camera' | 'audio' | 'screen';
 
 export interface PairingCodeValidationResult {
@@ -43,61 +83,35 @@ export const checkChildPairingCodeValidity = async (
   deviceId?: string
 ): Promise<PairingCodeValidationResult> => {
   const cleanCode = normalizeCode(pairingCode);
-  if (!cleanCode) {
-    return { isValid: false, isRegenerated: false, message: 'Missing pairing code' };
-  }
-
+  if (!cleanCode) return { isValid: false, isRegenerated: false, message: 'Missing pairing code' };
   try {
     const regCode =
       localStorage.getItem(`kidguard_regenerated_code_${cleanCode}`) ||
       (deviceId ? localStorage.getItem(`kidguard_regenerated_code_${deviceId}`) : null);
     if (regCode && regCode !== cleanCode) {
       return {
-        isValid: false,
-        isRegenerated: true,
-        newPairingCode: regCode,
-        previousPairingCode: cleanCode,
+        isValid: false, isRegenerated: true, newPairingCode: regCode, previousPairingCode: cleanCode,
         message: `Child device regenerated pairing code. Please re-link using code ${regCode}`,
       };
     }
-  } catch {
-    // ignore storage errors
-  }
-
-  if (!database) return { isValid: true, isRegenerated: false };
-
+  } catch {}
+  if (!database || !cleanCode) return { isValid: true, isRegenerated: false };
   try {
-    const devSnap = await get(ref(database, `devices/${cleanCode}`));
-    if (devSnap.exists()) {
-      const data = devSnap.val();
-      if (data?.newPairingCode && norm(String(data.newPairingCode)) !== cleanCode) {
-        const newCode = norm(String(data.newPairingCode));
+    const snap = await get(ref(database, `devices/${cleanCode}`));
+    if (snap.exists()) {
+      const data = snap.val();
+      const newCode = data?.newPairingCode ? norm(String(data.newPairingCode)) : undefined;
+      if ((newCode && newCode !== cleanCode) || data?.status === 'regenerated' || data?.status === 'expired') {
         return {
-          isValid: false,
-          isRegenerated: true,
-          newPairingCode: newCode,
-          previousPairingCode: cleanCode,
-          message: `Child device regenerated pairing code. Please re-link using code ${newCode}`,
-        };
-      }
-      if (data?.status === 'regenerated' || data?.status === 'expired') {
-        const newCode = data?.newPairingCode ? norm(String(data.newPairingCode)) : undefined;
-        return {
-          isValid: false,
-          isRegenerated: !!newCode,
-          newPairingCode: newCode,
-          previousPairingCode: cleanCode,
+          isValid: false, isRegenerated: Boolean(newCode), newPairingCode: newCode, previousPairingCode: cleanCode,
           message: newCode
             ? `Child device regenerated pairing code. Please re-link using code ${newCode}`
             : 'Child pairing code is no longer valid',
         };
       }
     }
-    return { isValid: true, isRegenerated: false };
-  } catch (e) {
-    console.warn('Error checking child pairing code validity:', e);
-    return { isValid: true, isRegenerated: false };
-  }
+  } catch {}
+  return { isValid: true, isRegenerated: false };
 };
 
 export const subscribeToChildPairingCodeValidity = (
@@ -107,65 +121,32 @@ export const subscribeToChildPairingCodeValidity = (
   onStatusChange: (result: PairingCodeValidationResult) => void
 ): (() => void) => {
   const cleanCode = normalizeCode(pairingCode);
-  let isSubscribed = true;
-  const unsubs: (() => void)[] = [];
-
-  const notifyNewCode = (newCode: string) => {
-    if (!isSubscribed) return;
-    const formatted = norm(newCode);
-    if (formatted && formatted !== cleanCode) {
+  if (!database || !cleanCode) return () => {};
+  let active = true;
+  checkChildPairingCodeValidity(cleanCode, deviceId).then((res) => {
+    if (active && !res.isValid) onStatusChange(res);
+  });
+  const unsub = onValue(ref(database, `devices/${cleanCode}`), (snap: DataSnapshot) => {
+    if (!active || !snap.exists()) return;
+    const data = snap.val();
+    const newCode = data?.newPairingCode ? norm(String(data.newPairingCode)) : undefined;
+    if ((newCode && newCode !== cleanCode) || data?.status === 'regenerated' || data?.status === 'expired') {
       onStatusChange({
-        isValid: false,
-        isRegenerated: true,
-        newPairingCode: formatted,
-        previousPairingCode: cleanCode,
-        message: `Child device regenerated pairing code. Please re-link using code ${formatted}`,
+        isValid: false, isRegenerated: Boolean(newCode), newPairingCode: newCode, previousPairingCode: cleanCode,
+        message: newCode
+          ? `Child device regenerated pairing code. Please re-link using code ${newCode}`
+          : 'Child pairing code is no longer valid',
       });
     }
-  };
-
-  checkChildPairingCodeValidity(cleanCode, deviceId).then((res) => {
-    if (isSubscribed && !res.isValid) onStatusChange(res);
   });
-
-  if (database && cleanCode) {
-    const devRef = ref(database, `devices/${cleanCode}`);
-    const unsubDev = onValue(devRef, (snap: DataSnapshot) => {
-      if (!isSubscribed || !snap.exists()) return;
-      const data = snap.val();
-      if (data?.newPairingCode && norm(String(data.newPairingCode)) !== cleanCode) {
-        notifyNewCode(String(data.newPairingCode));
-      } else if (data?.status === 'regenerated' || data?.status === 'expired') {
-        const newCode = data?.newPairingCode ? norm(String(data.newPairingCode)) : undefined;
-        onStatusChange({
-          isValid: false,
-          isRegenerated: !!newCode,
-          newPairingCode: newCode,
-          previousPairingCode: cleanCode,
-          message: newCode
-            ? `Child device regenerated pairing code. Please re-link using code ${newCode}`
-            : 'Child pairing code is no longer valid',
-        });
-      }
-    });
-    unsubs.push(unsubDev);
-  }
-
-  return () => {
-    isSubscribed = false;
-    unsubs.forEach((u) => {
-      try {
-        u();
-      } catch {
-        // ignore
-      }
-    });
-  };
+  return () => { active = false; try { unsub(); } catch {} };
 };
 
 export interface StartWebRTCOptions {
   mode?: WebRTCStreamMode;
+  existingStream?: MediaStream;
   cameraFacing?: 'front' | 'back' | 'user' | 'environment';
+  isCancelled?: () => boolean;
   onStream?: (stream: MediaStream) => void;
   onLocalStream?: (stream: MediaStream) => void;
   onRemoteStream?: (stream: MediaStream) => void;
@@ -179,11 +160,22 @@ export interface ManagedWebRTCSession {
   cleanup: () => void;
 }
 
-/**
- * Unified WebRTC peer helper using RTDB `/devices/{code}/stream`.
- * - Child (`isChild = true`): initializes stream node, captures media, creates Offer, watches Answer, queues ICE.
- * - Parent (`isChild = false`): watches Offer, sets remote description, flushes ICE queue, creates Answer.
- */
+export interface WebRTCSignalingSession extends ManagedWebRTCSession {
+  reconnect: () => Promise<void>;
+  switchCamera: (facing: 'front' | 'back') => Promise<void>;
+  checkCodeValidity?: () => Promise<PairingCodeValidationResult>;
+}
+
+export interface ScreenFrameData {
+  frame?: string;
+  status?: string;
+  activeApp?: string;
+  timestamp?: number;
+  source?: 'rtdb_frame';
+  battery?: number;
+  [key: string]: string | number | boolean | undefined;
+}
+
 export const startWebRTC = async (
   code: string,
   isChild: boolean,
@@ -193,83 +185,146 @@ export const startWebRTC = async (
   const mode: WebRTCStreamMode = options.mode || 'camera';
   let pc: RTCPeerConnection | null = null;
   let localStream: MediaStream | null = null;
-  let streamCleanups: (() => void)[] = [];
+  let unsubs: (() => void)[] = [];
   let isCleanedUp = false;
+  let disconnectStatusTimer: number | null = null;
 
   const cleanup = () => {
     if (isCleanedUp) return;
     isCleanedUp = true;
-    streamCleanups.forEach((fn) => {
-      try {
-        fn();
-      } catch {
-        // ignore
-      }
-    });
-    streamCleanups = [];
+    if (disconnectStatusTimer !== null) {
+      window.clearTimeout(disconnectStatusTimer);
+      disconnectStatusTimer = null;
+    }
+    unsubs.splice(0).forEach((fn) => { try { fn(); } catch {} });
     if (pc) {
       try {
-        pc.onicecandidate = null;
-        pc.ontrack = null;
-        pc.onconnectionstatechange = null;
+        pc.onicecandidate = pc.oniceconnectionstatechange = pc.ontrack = pc.onconnectionstatechange = null;
         pc.close();
-      } catch {
-        // ignore
-      }
+      } catch {}
       pc = null;
     }
-    if (localStream) {
-      localStream.getTracks().forEach((t) => t.stop());
-      localStream = null;
-    }
+    if (!options.existingStream) localStream?.getTracks().forEach((t) => t.stop());
+    localStream = null;
   };
+  const isSessionInactive = () => isCleanedUp || options.isCancelled?.() === true;
 
   if (!cleanCode) {
-    const err = new Error('Missing device pairing code');
-    options.onError?.(err);
+    options.onError?.(new Error('Missing device pairing code'));
     return { peerConnection: null, cleanup };
   }
 
   try {
-    const peer = new RTCPeerConnection(peerConfiguration);
+    const config = await getPeerConfiguration();
+    if (isSessionInactive()) return { peerConnection: null, cleanup };
+    const peer = new RTCPeerConnection(config);
     pc = peer;
     const iceQueue: RTCIceCandidateInit[] = [];
+    let settingRemote = false;
+    let remoteStream: MediaStream | null = null;
+    let hasNotifiedRemoteStream = false;
+
+    const clearDisconnectStatusTimer = () => {
+      if (disconnectStatusTimer !== null) {
+        window.clearTimeout(disconnectStatusTimer);
+        disconnectStatusTimer = null;
+      }
+    };
+    const reportDisconnectAfterGracePeriod = () => {
+      options.onStatusChange?.('Connecting…');
+      if (disconnectStatusTimer !== null) return;
+      disconnectStatusTimer = window.setTimeout(() => {
+        disconnectStatusTimer = null;
+        if (
+          isSessionInactive() ||
+          (peer.connectionState !== 'disconnected' && peer.iceConnectionState !== 'disconnected')
+        ) return;
+        options.onStatusChange?.('WebRTC disconnected');
+        options.onConnectionStateChange?.('disconnected');
+      }, 3000);
+    };
+
+    const flushIce = async () => {
+      if (!peer.remoteDescription || settingRemote || peer.signalingState === 'closed') return;
+      while (iceQueue.length && !isSessionInactive()) {
+        try { await peer.addIceCandidate(new RTCIceCandidate(iceQueue.shift()!)); } catch {}
+      }
+    };
 
     peer.onicecandidate = (e) => {
-      if (e.candidate && !isCleanedUp) {
+      if (e.candidate && !isSessionInactive()) {
         addIce(cleanCode, isChild ? 'childCandidates' : 'parentCandidates', e.candidate).catch(() => {});
       }
     };
 
+    peer.oniceconnectionstatechange = () => {
+      if (peer.iceConnectionState === 'connected' || peer.iceConnectionState === 'completed') {
+        clearDisconnectStatusTimer();
+        window.setTimeout(async () => {
+          if (isSessionInactive() || peer.connectionState === 'closed') return;
+          try {
+            const stats = await peer.getStats();
+            const pair = [...stats.values()].find(
+              (report) => report.type === 'candidate-pair' &&
+                ((report as RTCIceCandidatePairStats & { selected?: boolean }).selected ||
+                  (report as RTCIceCandidatePairStats).nominated ||
+                  (report as RTCIceCandidatePairStats).state === 'succeeded')
+            ) as RTCIceCandidatePairStats | undefined;
+            const localType = pair ? stats.get(pair.localCandidateId)?.candidateType || 'unknown' : 'unknown';
+            const remoteType = pair ? stats.get(pair.remoteCandidateId)?.candidateType || 'unknown' : 'unknown';
+            const isRelay = localType === 'relay' || remoteType === 'relay';
+            console.log(`[KidGuard Route] ${isRelay ? 'TURN Relay' : 'P2P Direct'} (${localType} -> ${remoteType})`);
+          } catch (err) {
+            console.error('[KidGuard Route] Failed to determine connection route', err);
+          }
+        }, 400);
+      }
+      if (isSessionInactive()) return;
+      if (peer.iceConnectionState === 'disconnected') {
+        reportDisconnectAfterGracePeriod();
+      } else if (peer.iceConnectionState === 'failed') {
+        clearDisconnectStatusTimer();
+        options.onStatusChange?.('ICE connection failed');
+      }
+    };
+
     peer.ontrack = (e) => {
-      if (isCleanedUp || isChild) return;
-      const remoteStream = e.streams && e.streams[0] ? e.streams[0] : e.track ? new MediaStream([e.track]) : null;
-      if (!remoteStream) return;
+      if (isSessionInactive() || isChild) return;
+      remoteStream ??= e.streams?.[0] || new MediaStream();
+      if (e.track && !remoteStream.getTracks().some((track) => track.id === e.track.id)) {
+        remoteStream.addTrack(e.track);
+      }
+      if (!remoteStream.getTracks().length || hasNotifiedRemoteStream) return;
+
+      hasNotifiedRemoteStream = true;
       options.onRemoteStream?.(remoteStream);
       options.onStream?.(remoteStream);
     };
 
     peer.onconnectionstatechange = () => {
-      if (isCleanedUp) return;
-      options.onConnectionStateChange?.(peer.connectionState);
+      if (isSessionInactive()) return;
       if (peer.connectionState === 'connected') {
-        options.onStatusChange?.(
-          mode === 'audio'
-            ? 'Live audio connected'
-            : mode === 'screen'
-            ? 'Live screen connected'
-            : 'Live camera connected'
-        );
-      } else if (peer.connectionState === 'failed' || peer.connectionState === 'disconnected') {
+        clearDisconnectStatusTimer();
+        options.onConnectionStateChange?.(peer.connectionState);
+        options.onStatusChange?.(`Live ${mode} connected`);
+      } else if (peer.connectionState === 'disconnected') {
+        reportDisconnectAfterGracePeriod();
+      } else {
+        options.onConnectionStateChange?.(peer.connectionState);
+        if (peer.connectionState === 'connecting') options.onStatusChange?.('Connecting…');
+      }
+      if (peer.connectionState === 'failed') {
+        clearDisconnectStatusTimer();
+        options.onConnectionStateChange?.(peer.connectionState);
         options.onStatusChange?.(`WebRTC ${peer.connectionState}`);
       }
     };
 
-    streamCleanups.push(
+    unsubs.push(
       watchIce(cleanCode, isChild ? 'parentCandidates' : 'childCandidates', async (c) => {
-        if (isCleanedUp) return;
-        if (peer.remoteDescription) {
-          await peer.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+        if (isSessionInactive() || peer.signalingState === 'closed') return;
+        if (peer.remoteDescription && !settingRemote) {
+          try { await peer.addIceCandidate(new RTCIceCandidate(c)); } catch {}
         } else {
           iceQueue.push(c);
         }
@@ -278,398 +333,223 @@ export const startWebRTC = async (
 
     if (isChild) {
       await startStreamNode(cleanCode, mode);
-
-      const { stream: capturedStream } = await acquireAndConfigureMediaStream(peer, {
-        mode,
-        cameraFacing: options.cameraFacing,
-        isCleanedUp: () => isCleanedUp,
-        onStatusChange: options.onStatusChange,
-        onLocalStream: options.onLocalStream,
-        onStream: options.onStream,
-        onError: options.onError,
-      });
-
-      if (!capturedStream || isCleanedUp) {
-        capturedStream?.getTracks().forEach((t) => t.stop());
+      if (isSessionInactive()) {
+        cleanup();
         return { peerConnection: null, cleanup };
       }
-
-      localStream = capturedStream;
-
+      const { stream } = await acquireAndConfigureMediaStream(peer, {
+        mode, cameraFacing: options.cameraFacing, existingStream: options.existingStream, isCleanedUp: isSessionInactive,
+        onStatusChange: options.onStatusChange, onLocalStream: options.onLocalStream,
+        onStream: options.onStream, onError: options.onError,
+      });
+      if (!stream || isSessionInactive()) {
+        if (!options.existingStream) stream?.getTracks().forEach((t) => t.stop());
+        cleanup();
+        return { peerConnection: null, cleanup };
+      }
+      localStream = stream;
       const offer = await peer.createOffer();
+      if (isSessionInactive() || peer.signalingState === 'closed') {
+        cleanup();
+        return { peerConnection: null, cleanup };
+      }
       await peer.setLocalDescription(offer);
+      if (isSessionInactive()) {
+        cleanup();
+        return { peerConnection: null, cleanup };
+      }
       await sendSDP(cleanCode, 'offer', offer);
-      options.onStatusChange?.('Offer sent • Waiting for parent answer…');
 
-      streamCleanups.push(
+      unsubs.push(
         watchSDP(cleanCode, 'answer', async (ans) => {
-          if (isCleanedUp || peer.currentRemoteDescription) return;
-          try {
-            await peer.setRemoteDescription(new RTCSessionDescription(ans));
-            while (iceQueue.length) {
-              await peer.addIceCandidate(new RTCIceCandidate(iceQueue.shift()!)).catch(() => {});
-            }
-            options.onStatusChange?.(
-              mode === 'audio'
-                ? 'Live Audio Connected'
-                : mode === 'screen'
-                ? 'Live Screen Connected'
-                : 'Live Camera Connected'
-            );
-          } catch (err) {
-            console.warn('Error applying parent answer:', err);
-          }
+          if (isSessionInactive() || peer.signalingState === 'closed' || peer.currentRemoteDescription || settingRemote) return;
+          settingRemote = true;
+          try { await peer.setRemoteDescription(new RTCSessionDescription(ans)); } finally { settingRemote = false; }
+          await flushIce();
         })
       );
     } else {
-      options.onStatusChange?.('Listening for child WebRTC offer…');
-      streamCleanups.push(
+      unsubs.push(
         watchSDP(cleanCode, 'offer', async (offSdp) => {
-          if (isCleanedUp || peer.currentRemoteDescription) return;
-          try {
-            options.onStatusChange?.('Offer received • Establishing P2P connection…');
-            await peer.setRemoteDescription(new RTCSessionDescription(offSdp));
-            while (iceQueue.length) {
-              await peer.addIceCandidate(new RTCIceCandidate(iceQueue.shift()!)).catch(() => {});
-            }
-            const ans = await peer.createAnswer();
-            await peer.setLocalDescription(ans);
-            await sendSDP(cleanCode, 'answer', ans);
-            options.onStatusChange?.('Answer sent • Connecting media stream…');
-          } catch (err) {
-            console.warn('Error answering child offer:', err);
-          }
+          if (isSessionInactive() || peer.signalingState === 'closed' || peer.currentRemoteDescription || settingRemote) return;
+          settingRemote = true;
+          try { await peer.setRemoteDescription(new RTCSessionDescription(offSdp)); } catch { return; } finally { settingRemote = false; }
+          const ans = await peer.createAnswer();
+          if (isSessionInactive()) return;
+          await peer.setLocalDescription(ans);
+          if (isSessionInactive()) return;
+          await sendSDP(cleanCode, 'answer', ans);
+          await flushIce();
         })
       );
     }
   } catch (err: any) {
-    console.error('WebRTC session error:', err);
     cleanup();
     options.onError?.(err);
   }
 
-  return {
-    get peerConnection() {
-      return pc;
-    },
-    cleanup,
-  };
+  return { get peerConnection() { return pc; }, cleanup };
 };
 
-export interface WebRTCSignalingOptions {
-  mode?: 'camera' | 'audio';
-  cameraFacing?: 'front' | 'back';
-  pairingCode?: string;
-  onStream: (stream: MediaStream) => void;
-  onStatusChange?: (status: string) => void;
-  onError?: (err: Error) => void;
-  onConnectionStateChange?: (state: RTCPeerConnectionState) => void;
-  onPairingCodeInvalidated?: (newPairingCode?: string) => void;
-}
-
-export interface WebRTCSignalingSession {
-  peerConnection: RTCPeerConnection | null;
-  reconnect: () => Promise<void>;
-  cleanup: () => void;
-  switchCamera: (facing: 'front' | 'back') => Promise<void>;
-  checkCodeValidity?: () => Promise<PairingCodeValidationResult>;
-}
-
-/**
- * Parent-side WebRTC camera/audio session: starts receiver first, then dispatches `startCamera` or `startAudio`.
- */
 export const startParentWebRTCSession = async (
-  deviceId: string,
-  parentUid: string,
-  childId: string,
-  options: WebRTCSignalingOptions
-): Promise<WebRTCSignalingSession> => {
-  const activePairingCode = normalizeCode(options.pairingCode || deviceId);
-  const mode = options.mode || 'camera';
-  let currentFacing = options.cameraFacing || 'back';
-  let activeSession: ManagedWebRTCSession | null = null;
-  let validityUnsub: (() => void) | null = null;
-  let stopTimer: any = null;
-  let isCleanedUp = false;
-
-  if (activePairingCode) {
-    validityUnsub = subscribeToChildPairingCodeValidity(
-      activePairingCode,
-      deviceId,
-      childId,
-      (result) => {
-        if (!result.isValid && result.isRegenerated && result.newPairingCode) {
-          const msg = `Child device regenerated pairing code. Please re-link using code ${result.newPairingCode}`;
-          options.onStatusChange?.(msg);
-          options.onPairingCodeInvalidated?.(result.newPairingCode);
-        }
-      }
-    );
+  deviceId: string, parentUid: string, childId: string,
+  options: {
+    mode?: 'camera' | 'audio'; cameraFacing?: 'front' | 'back'; pairingCode?: string;
+    onStream: (s: MediaStream) => void; onStatusChange?: (m: string) => void;
+    onError?: (e: Error) => void; onConnectionStateChange?: (s: RTCPeerConnectionState) => void;
   }
-
-  const initConnection = async () => {
-    if (stopTimer) {
-      clearTimeout(stopTimer);
-      stopTimer = null;
-    }
-    activeSession?.cleanup();
-    activeSession = null;
-    if (isCleanedUp) return;
-
-    await stopStreamNode(activePairingCode).catch(() => {});
-    if (isCleanedUp) return;
-
-    activeSession = await startWebRTC(activePairingCode, false, {
-      mode,
-      cameraFacing: currentFacing,
-      onRemoteStream: options.onStream,
-      onStatusChange: options.onStatusChange,
-      onError: options.onError,
-      onConnectionStateChange: options.onConnectionStateChange,
-    });
-
-    const cmd = mode === 'audio' ? 'startAudio' : 'startCamera';
-    await sendCmd(activePairingCode, cmd, {
-      command: mode === 'audio' ? 'startAudio' : 'startStream',
-      parentUid,
-      childId,
-      cameraFacing: currentFacing,
-    });
-    options.onStatusChange?.(
-      mode === 'audio'
-        ? 'Live audio requested • Waiting for child device…'
-        : 'Live camera requested • Waiting for child device…'
-    );
-  };
-
-  await initConnection();
-
-  return {
-    get peerConnection() {
-      return activeSession?.peerConnection || null;
-    },
-    reconnect: async () => {
-      options.onStatusChange?.('Reconnecting WebRTC session…');
-      await initConnection();
-    },
-    switchCamera: async (facing: 'front' | 'back') => {
-      currentFacing = facing;
-      await sendCmd(activePairingCode, 'switchCamera', {
-        parentUid,
-        childId,
-        cameraFacing: facing,
-      });
-    },
-    checkCodeValidity: async () => checkChildPairingCodeValidity(activePairingCode, deviceId),
-    cleanup: () => {
-      if (isCleanedUp) return;
-      isCleanedUp = true;
-      if (stopTimer) {
-        clearTimeout(stopTimer);
-        stopTimer = null;
-      }
-      if (validityUnsub) {
-        validityUnsub();
-        validityUnsub = null;
-      }
-      activeSession?.cleanup();
-      activeSession = null;
-      sendCmd(activePairingCode, 'stopStream', { parentUid, childId }).catch(() => {});
-      stopTimer = setTimeout(() => {
-        stopStreamNode(activePairingCode).catch(() => {});
-      }, 800);
-    },
-  };
-};
-
-export interface ScreenFrameData {
-  frame?: string;
-  activeApp?: string;
-  timestamp?: number;
-  fps?: number;
-  orientation?: 'portrait' | 'landscape';
-  battery?: number;
-  status?: 'streaming' | 'paused' | 'standby' | 'mirroring' | 'stopped';
-  deviceModel?: string;
-  source?: 'rtdb_frame' | 'webrtc_stream' | 'simulated';
-  isSharing?: boolean;
-  command?: string;
-  commandId?: string;
-  commandAcknowledged?: boolean;
-}
-
-export const subscribeToDeviceScreen = (
-  pairingCodeOrDeviceId: string,
-  onScreenFrame: (screenData: ScreenFrameData) => void,
-  onError?: (err: Error) => void
-): (() => void) => {
-  if (!database) return () => {};
-  const cleanKey = normalizeCode(pairingCodeOrDeviceId);
-  if (!cleanKey) return () => {};
-
-  let isSubscribed = true;
-  const screenRef = ref(database, `devices/${cleanKey}/screen`);
-
-  const handleValue = (snapshot: DataSnapshot) => {
-    if (!isSubscribed) return;
-    try {
-      if (snapshot.exists()) {
-        const val = snapshot.val();
-        if (val && typeof val === 'object') {
-          onScreenFrame({ ...val, source: 'rtdb_frame' });
-        }
-      }
-    } catch (err: any) {
-      console.warn(`Error parsing screen data for ${cleanKey}:`, err);
-      onError?.(err);
-    }
-  };
-
-  const unsub = onValue(screenRef, handleValue, (err: any) => {
-    console.warn(`Screen frame listener error for /devices/${cleanKey}/screen:`, err);
-    onError?.(err);
-  });
-
-  return () => {
-    isSubscribed = false;
-    try {
-      unsub();
-    } catch {}
-  };
-};
-
-export const updateDeviceScreen = async (
-  pairingCodeOrDeviceId: string,
-  screenData: Partial<ScreenFrameData>
-): Promise<void> => {
-  if (!database) return;
-  const cleanKey = normalizeCode(pairingCodeOrDeviceId);
-  if (!cleanKey) return;
-
-  await update(ref(database, `devices/${cleanKey}/screen`), {
-    ...sanitizeForRTDB(screenData),
-    timestamp: Date.now(),
-  });
-};
-
-export interface ScreenSignalingOptions {
-  onStream: (stream: MediaStream) => void;
-  onFrameData?: (data: ScreenFrameData) => void;
-  onStatusChange?: (status: string) => void;
-  onError?: (err: Error) => void;
-  onConnectionStateChange?: (state: RTCPeerConnectionState) => void;
-}
-
-/**
- * Parent-side WebRTC screen mirroring session using unified `startWebRTC`.
- */
-export const startParentScreenShareSession = async (
-  deviceId: string,
-  parentUid: string,
-  childId: string,
-  options: ScreenSignalingOptions
-): Promise<WebRTCSignalingSession> => {
-  const activePairingCode = normalizeCode(deviceId);
-  let activeSession: ManagedWebRTCSession | null = null;
+) => {
+  const code = normalizeCode(options.pairingCode || deviceId);
+  const sessionGeneration = ++nextParentSessionGeneration;
+  parentSessionGenerations.set(code, sessionGeneration);
+  const mode = options.mode || 'camera';
+  let facing = options.cameraFacing || 'back';
+  let active: ManagedWebRTCSession | null = null;
   let stopTimer: any = null;
-  let isCleanedUp = false;
+  let closed = false;
 
-  const initConnection = async () => {
-    if (stopTimer) {
-      clearTimeout(stopTimer);
-      stopTimer = null;
-    }
-    activeSession?.cleanup();
-    activeSession = null;
-    if (isCleanedUp) return;
+  const init = async () => {
+    if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
+    active?.cleanup(); active = null;
+    if (closed) return;
+    await stopStreamNode(code).catch(() => {});
+    if (closed) return;
 
-    await stopStreamNode(activePairingCode).catch(() => {});
-    if (isCleanedUp) return;
-
-    activeSession = await startWebRTC(activePairingCode, false, {
-      mode: 'screen',
-      onRemoteStream: options.onStream,
-      onStatusChange: options.onStatusChange,
-      onError: options.onError,
+    active = await startWebRTC(code, false, {
+      mode, cameraFacing: facing, onRemoteStream: options.onStream,
+      onStatusChange: options.onStatusChange, onError: options.onError,
       onConnectionStateChange: options.onConnectionStateChange,
     });
-
-    await sendCmd(activePairingCode, 'startScreenShare', {
-      parentUid,
-      childId,
-    });
-    options.onStatusChange?.('Screen mirror requested • Waiting for child device…');
+    try {
+      await sendCmd(code, mode === 'audio' ? 'startAudio' : 'startCamera', {
+        command: mode === 'audio' ? 'startAudio' : 'startStream', parentUid, childId, cameraFacing: facing,
+      });
+    } catch (err: any) {
+      options.onError?.(err instanceof Error ? err : new Error(String(err)));
+      throw err;
+    }
   };
 
-  await initConnection();
+  await init();
 
   return {
-    get peerConnection() {
-      return activeSession?.peerConnection || null;
+    get peerConnection() { return active?.peerConnection || null; },
+    reconnect: init,
+    switchCamera: async (next: 'front' | 'back') => {
+      try {
+        await sendCmd(code, 'switchCamera', { parentUid, childId, cameraFacing: next });
+        facing = next;
+      } catch (err: unknown) {
+        options.onError?.(err instanceof Error ? err : new Error(String(err)));
+        throw err;
+      }
     },
-    reconnect: async () => {
-      options.onStatusChange?.('Reconnecting WebRTC screen mirror…');
-      await initConnection();
+    cleanup: () => {
+      if (closed) return;
+      closed = true;
+      if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
+      active?.cleanup(); active = null;
+      stopTimer = setTimeout(() => {
+        if (parentSessionGenerations.get(code) === sessionGeneration) {
+          parentSessionGenerations.delete(code);
+          sendCmd(code, 'stopStream', { parentUid, childId }).catch(() => {});
+          stopStreamNode(code).catch(() => {});
+        }
+      }, 0);
     },
+  };
+};
+
+export const startParentScreenShareSession = async (
+  deviceId: string, parentUid: string, childId: string,
+  options: {
+    pairingCode?: string;
+    isCancelled?: () => boolean;
+    onStream: (s: MediaStream) => void; onStatusChange?: (m: string) => void;
+    onError?: (e: Error) => void; onConnectionStateChange?: (s: RTCPeerConnectionState) => void;
+  }
+) => {
+  const code = normalizeCode(options.pairingCode || deviceId);
+  const sessionGeneration = ++nextParentSessionGeneration;
+  parentSessionGenerations.set(code, sessionGeneration);
+  let active: ManagedWebRTCSession | null = null;
+  let stopTimer: any = null;
+  let closed = false;
+
+  const init = async () => {
+    if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
+    active?.cleanup(); active = null;
+    const isSessionCancelled = () =>
+      closed || options.isCancelled?.() === true || parentSessionGenerations.get(code) !== sessionGeneration;
+    if (isSessionCancelled()) return;
+    await stopStreamNode(code).catch(() => {});
+    if (isSessionCancelled()) return;
+
+    const sessionPromise = startWebRTC(code, false, {
+      mode: 'screen', onRemoteStream: options.onStream,
+      onStatusChange: options.onStatusChange, onError: options.onError,
+      onConnectionStateChange: options.onConnectionStateChange,
+      isCancelled: isSessionCancelled,
+    });
+
+    if (isSessionCancelled()) {
+      (await sessionPromise).cleanup();
+      return;
+    }
+    try {
+      if (isSessionCancelled()) {
+        (await sessionPromise).cleanup();
+        return;
+      }
+      await sendCmd(code, 'startScreenShare', { parentUid, childId });
+    } catch (err: any) {
+      (await sessionPromise).cleanup();
+      options.onError?.(err instanceof Error ? err : new Error(String(err)));
+      throw err;
+    }
+    active = await sessionPromise;
+  };
+
+  await init();
+
+  return {
+    get peerConnection() { return active?.peerConnection || null; },
+    reconnect: init,
     switchCamera: async () => {},
     cleanup: () => {
-      if (isCleanedUp) return;
-      isCleanedUp = true;
-      if (stopTimer) {
-        clearTimeout(stopTimer);
-        stopTimer = null;
-      }
-      activeSession?.cleanup();
-      activeSession = null;
-      sendCmd(activePairingCode, 'stopScreenShare', { parentUid, childId }).catch(() => {});
+      if (closed) return;
+      closed = true;
+      if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
+      active?.cleanup(); active = null;
       stopTimer = setTimeout(() => {
-        stopStreamNode(activePairingCode).catch(() => {});
-      }, 800);
+        if (parentSessionGenerations.get(code) === sessionGeneration) {
+          parentSessionGenerations.delete(code);
+          sendCmd(code, 'stopScreenShare', { parentUid, childId }).catch(() => {});
+          stopStreamNode(code).catch(() => {});
+        }
+      }, 0);
     },
   };
 };
 
-/**
- * Child-side WebRTC camera or audio broadcaster (Offerer) using unified `startWebRTC`.
- */
-export const startChildWebRTCSession = async (
+export const startChildWebRTCSession = (
   pairingCode: string,
-  options: {
-    mode?: 'camera' | 'audio';
-    cameraFacing?: 'front' | 'back' | 'user' | 'environment';
-    onStream: (stream: MediaStream) => void;
-    onStatusChange?: (status: string) => void;
-    onError?: (err: Error) => void;
-    onConnectionStateChange?: (state: RTCPeerConnectionState) => void;
-  }
-): Promise<ManagedWebRTCSession> => {
-  return startWebRTC(pairingCode, true, {
-    mode: options.mode || 'camera',
-    cameraFacing: options.cameraFacing,
-    onLocalStream: options.onStream,
-    onStatusChange: options.onStatusChange,
-    onError: options.onError,
-    onConnectionStateChange: options.onConnectionStateChange,
-  });
+  options: { mode?: 'camera' | 'audio'; cameraFacing?: 'front' | 'back' | 'user' | 'environment'; isCancelled?: () => boolean; onStream: (s: MediaStream) => void; onStatusChange?: (m: string) => void; onError?: (e: Error) => void; onConnectionStateChange?: (s: RTCPeerConnectionState) => void; }
+) => startWebRTC(pairingCode, true, { ...options, mode: options.mode || 'camera', onLocalStream: options.onStream });
+
+export const startChildScreenShareSession = (
+  pairingCode: string,
+  options: { existingStream?: MediaStream; onStream: (s: MediaStream) => void; onStatusChange?: (m: string) => void; onError?: (e: Error) => void; onConnectionStateChange?: (s: RTCPeerConnectionState) => void; }
+) => startWebRTC(pairingCode, true, { ...options, mode: 'screen', onLocalStream: options.onStream });
+
+export const subscribeToDeviceScreen = (code: string, cb: (d: any) => void, onError?: (e: Error) => void) => {
+  const c = normalizeCode(code);
+  if (!database || !c) return () => {};
+  return onValue(ref(database, `devices/${c}/screen`), (s: DataSnapshot) => s.exists() && cb({ ...s.val(), source: 'rtdb_frame' }), onError);
 };
 
-/**
- * Child-side WebRTC screen share broadcaster (Offerer) using unified `startWebRTC`.
- */
-export const startChildScreenShareSession = async (
-  pairingCode: string,
-  options: {
-    onStream: (stream: MediaStream) => void;
-    onStatusChange?: (status: string) => void;
-    onError?: (err: Error) => void;
-    onConnectionStateChange?: (state: RTCPeerConnectionState) => void;
-  }
-): Promise<ManagedWebRTCSession> => {
-  return startWebRTC(pairingCode, true, {
-    mode: 'screen',
-    onLocalStream: options.onStream,
-    onStatusChange: options.onStatusChange,
-    onError: options.onError,
-    onConnectionStateChange: options.onConnectionStateChange,
-  });
+export const updateDeviceScreen = async (code: string, data: Record<string, any>) => {
+  const c = normalizeCode(code);
+  if (!database || !c) return;
+  await update(ref(database, `devices/${c}/screen`), { ...sanitizeForRTDB(data), updatedAt: Date.now() });
 };

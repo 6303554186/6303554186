@@ -1,6 +1,7 @@
 export interface MediaPipelineOptions {
   mode: 'camera' | 'audio' | 'screen';
   cameraFacing?: 'front' | 'back' | 'user' | 'environment' | string;
+  existingStream?: MediaStream;
   isCleanedUp: () => boolean;
   onStatusChange?: (status: string) => void;
   onError?: (err: Error) => void;
@@ -16,36 +17,39 @@ export const acquireAndConfigureMediaStream = async (
   let localStream: MediaStream | null = null;
 
   if (mode === 'screen') {
-    options.onStatusChange?.('Requesting screen sharing access…');
-    try {
-      if (!(navigator.mediaDevices as any)?.getDisplayMedia) {
-        throw new Error('Screen sharing is not supported in this browser.');
-      }
+    if (options.existingStream) {
+      localStream = options.existingStream;
+    } else {
+      options.onStatusChange?.('Requesting screen sharing access…');
+      const screenVideoConstraints: MediaTrackConstraints = {
+        width: { ideal: 1280, max: 1280 },
+        height: { ideal: 720, max: 720 },
+        frameRate: { ideal: 15, max: 20 },
+      };
       try {
-        localStream = await (navigator.mediaDevices as any).getDisplayMedia({
-          video: {
-            cursor: 'always',
-            displaySurface: 'monitor',
-          } as any,
-          audio: true,
-        });
-      } catch {
-        localStream = await (navigator.mediaDevices as any).getDisplayMedia({
-          video: {
-            cursor: 'always',
-            displaySurface: 'monitor',
-          } as any,
-          audio: false,
-        });
+        if (!(navigator.mediaDevices as any)?.getDisplayMedia) {
+          throw new Error('Screen sharing is not supported in this browser.');
+        }
+        try {
+          localStream = await (navigator.mediaDevices as any).getDisplayMedia({
+            video: screenVideoConstraints,
+            audio: true,
+          });
+        } catch {
+          localStream = await (navigator.mediaDevices as any).getDisplayMedia({
+            video: screenVideoConstraints,
+            audio: false,
+          });
+        }
+      } catch (screenErr: any) {
+        const msg =
+          screenErr?.message?.includes('Permission') || screenErr?.name === 'NotAllowedError'
+            ? 'Permission denied'
+            : (screenErr?.message || 'Screen sharing is not supported in this browser.');
+        const err = new Error(msg);
+        options.onError?.(err);
+        throw err;
       }
-    } catch (screenErr: any) {
-      const msg =
-        screenErr?.message?.includes('Permission') || screenErr?.name === 'NotAllowedError'
-          ? 'Permission denied'
-          : (screenErr?.message || 'Screen sharing is not supported in this browser.');
-      const err = new Error(msg);
-      options.onError?.(err);
-      throw err;
     }
   } else {
     options.onStatusChange?.(
@@ -61,9 +65,9 @@ export const acquireAndConfigureMediaStream = async (
           mode === 'camera'
             ? {
                 facingMode: { ideal: facingIdeal },
-                width: { ideal: 640 },
-                height: { ideal: 480 },
-                frameRate: { ideal: 20, max: 30 },
+              width: { ideal: 480, max: 640 },
+              height: { ideal: 360, max: 480 },
+              frameRate: { ideal: 15, max: 20 },
               }
             : false,
         audio: true,
@@ -80,7 +84,7 @@ export const acquireAndConfigureMediaStream = async (
   }
 
   if (options.isCleanedUp() || !localStream) {
-    localStream?.getTracks().forEach((t) => t.stop());
+    if (!options.existingStream) localStream?.getTracks().forEach((t) => t.stop());
     return { stream: null };
   }
 
@@ -95,22 +99,30 @@ export const acquireAndConfigureMediaStream = async (
     if (track.kind === 'video' && mode === 'camera' && track.applyConstraints) {
       try {
         await track.applyConstraints({
-          advanced: [{ focusMode: 'continuous' } as any],
+          advanced: [
+            { focusMode: 'continuous' } as any,
+            { videoStabilizationMode: 'continuous' } as any,
+          ],
         });
       } catch {
-        // ignore if device/browser does not expose focusMode constraint
+        // Ignore unsupported focus or stabilization constraints.
       }
     }
 
     const sender = peer.addTrack(track, streamToUse);
-    if (track.kind === 'video' && mode === 'camera' && sender.getParameters) {
+    if (track.kind === 'video' && (mode === 'camera' || mode === 'screen') && sender.getParameters) {
       try {
         const params = sender.getParameters();
         if (!params.encodings || params.encodings.length === 0) {
           params.encodings = [{}];
         }
-        params.encodings[0].maxBitrate = 250_000;
-        (params as any).degradationPreference = 'balanced';
+        if (mode === 'camera') {
+          params.encodings[0].maxBitrate = 250_000;
+          (params as any).degradationPreference = 'balanced';
+        } else {
+          params.encodings[0].maxBitrate = 1_000_000;
+          (params as any).degradationPreference = 'maintain-framerate';
+        }
         await sender.setParameters(params);
       } catch {
         // ignore unsupported browser encoder params

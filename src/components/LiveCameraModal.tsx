@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { Video, Mic, Volume2, VolumeX, RefreshCw, Sun } from 'lucide-react';
 import { startParentWebRTCSession, WebRTCSignalingSession } from '../services/webrtc';
 import { database, sendCmd } from '../services/firebase';
@@ -16,11 +16,20 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
   const [facing, setFacing] = useState<'front' | 'back'>('back');
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [lowLightBoost, setLowLightBoost] = useState<boolean>(false);
+  const [isSwitchingLens, setIsSwitchingLens] = useState<boolean>(false);
   const [status, setStatus] = useState('Connecting to child stream...');
+  const [retryTick, setRetryTick] = useState<number>(0);
+
   const peerSessionRef = useRef<WebRTCSignalingSession | null>(null);
   const facingRef = useRef<'front' | 'back'>('back');
+  const isSwitchingLensRef = useRef<boolean>(false);
   const isStoppedByParentRef = useRef<boolean>(false);
   const streamStartedRef = useRef<boolean>(false);
+  const reconnectAttemptsRef = useRef<number>(0);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const disconnectTimerRef = useRef<number | null>(null);
+  const stallTimerRef = useRef<number | null>(null);
+  const lensGuardTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     facingRef.current = facing;
@@ -37,44 +46,145 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
     .toUpperCase()
     .replace(/^DEV_|^CHILD_/i, '');
 
-  const syncVideoToLiveEdge = () => {
+  const syncVideoToLiveEdge = useCallback(() => {
     const el = videoRef.current;
     if (!el) return;
     try {
-      if (el.paused) {
-        el.play().catch(() => {});
+      if (el.srcObject && el.paused) {
+        el.play().catch(() => {
+          if (!el.muted) {
+            el.muted = true;
+            setIsMuted(true);
+            el.play().catch(() => {});
+          }
+        });
       }
     } catch {
       // ignore playback sync errors on live streams
     }
-  };
+  }, []);
+
+  const clearStallTimer = useCallback(() => {
+    if (stallTimerRef.current !== null) {
+      window.clearTimeout(stallTimerRef.current);
+      stallTimerRef.current = null;
+    }
+  }, []);
+
+  const clearLensGuardTimer = useCallback(() => {
+    if (lensGuardTimerRef.current !== null) {
+      window.clearTimeout(lensGuardTimerRef.current);
+      lensGuardTimerRef.current = null;
+    }
+  }, []);
+
+  const teardownSession = useCallback(() => {
+    clearStallTimer();
+    clearLensGuardTimer();
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (disconnectTimerRef.current !== null) {
+      window.clearTimeout(disconnectTimerRef.current);
+      disconnectTimerRef.current = null;
+    }
+    if (peerSessionRef.current) {
+      try {
+        peerSessionRef.current.cleanup();
+      } catch {
+        // ignore
+      }
+      peerSessionRef.current = null;
+    }
+    if (videoRef.current) {
+      const el = videoRef.current;
+      el.onloadedmetadata = null;
+      el.oncanplay = null;
+      el.onplaying = null;
+      el.onstalled = null;
+      el.onwaiting = null;
+      const src = el.srcObject as MediaStream | null;
+      if (src && typeof src.getTracks === 'function') {
+        src.getTracks().forEach((track) => {
+          try {
+            track.stop();
+          } catch {
+            // ignore
+          }
+        });
+      }
+      el.srcObject = null;
+    }
+  }, [clearStallTimer, clearLensGuardTimer]);
 
   useEffect(() => {
     let isMounted = true;
     let streamUnsub: (() => void) | null = null;
+    const sessionStartedAt = Date.now();
     isStoppedByParentRef.current = false;
     streamStartedRef.current = false;
     setStatus(mode === 'audio' ? 'Connecting to child microphone...' : 'Connecting to child camera...');
 
+    const scheduleReconnect = (reason: string) => {
+      if (!isMounted || isStoppedByParentRef.current) return;
+      if (Date.now() - sessionStartedAt < 12000 && !streamStartedRef.current) return;
+      if (reconnectAttemptsRef.current >= 4) {
+        setStatus(`Low signal / disconnected (${reason}). Tap Switch Lens or Live Camera to retry.`);
+        return;
+      }
+      reconnectAttemptsRef.current += 1;
+      const delay = Math.min(3000 * reconnectAttemptsRef.current, 10000);
+      setStatus(`Reconnecting (${reconnectAttemptsRef.current}/4)...`);
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+      }
+      reconnectTimerRef.current = window.setTimeout(() => {
+        if (isMounted && !isStoppedByParentRef.current) {
+          teardownSession();
+          setRetryTick((t) => t + 1);
+        }
+      }, delay);
+    };
+    const isWaitingForInitialStream = () =>
+      Date.now() - sessionStartedAt < 12000 && !streamStartedRef.current;
+    let latestConnectionState: RTCPeerConnectionState = 'new';
+    const deferDisconnect = (reason: string) => {
+      if (disconnectTimerRef.current !== null) {
+        window.clearTimeout(disconnectTimerRef.current);
+      }
+      disconnectTimerRef.current = window.setTimeout(() => {
+        disconnectTimerRef.current = null;
+        if (!isMounted || isStoppedByParentRef.current || latestConnectionState === 'connected') return;
+        if (isWaitingForInitialStream()) return;
+        setStatus(reason);
+        scheduleReconnect(reason);
+      }, 3000);
+    };
+
     if (database && targetCode) {
       const streamRef = ref(database, `devices/${targetCode}/stream`);
       streamUnsub = onValue(streamRef, (snap) => {
-        if (!isMounted) return;
+        if (!isMounted || isStoppedByParentRef.current) return;
         if (!snap.exists()) {
-          if (!isStoppedByParentRef.current && streamStartedRef.current) {
+          if (streamStartedRef.current) {
             setStatus('Stream stopped by child device');
           }
           return;
         }
         const data = snap.val();
         if (data?.status === 'stopped') {
-          if (!isStoppedByParentRef.current && streamStartedRef.current) {
+          if (streamStartedRef.current) {
             setStatus('Stream stopped by child device');
           }
         } else if (data?.status === 'active' || data?.status === 'streaming') {
           streamStartedRef.current = true;
+          reconnectAttemptsRef.current = 0;
+          syncVideoToLiveEdge();
           setStatus((prev) =>
-            prev.includes('Active') ? prev : 'Child stream ready • Connecting media...'
+            prev.includes('Active') || prev.includes('Switching')
+              ? prev
+              : 'Child stream ready • Connecting media...'
           );
         }
       });
@@ -85,32 +195,129 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
       mode,
       cameraFacing: facingRef.current,
       onStream: (stream) => {
-        if (isMounted && videoRef.current) {
-          streamStartedRef.current = true;
-          videoRef.current.srcObject = stream;
-          videoRef.current.onloadedmetadata = syncVideoToLiveEdge;
-          videoRef.current.oncanplay = syncVideoToLiveEdge;
-          videoRef.current.onplaying = syncVideoToLiveEdge;
-          videoRef.current.play().catch(() => {});
-          setStatus(mode === 'audio' ? 'Live Audio Active' : 'Live Camera Active');
+        if (!isMounted || isStoppedByParentRef.current) {
+          stream.getTracks?.().forEach((t) => {
+            try {
+              t.stop();
+            } catch {
+              // ignore
+            }
+          });
+          return;
         }
+        streamStartedRef.current = true;
+        reconnectAttemptsRef.current = 0;
+        clearLensGuardTimer();
+        isSwitchingLensRef.current = false;
+        setIsSwitchingLens(false);
+
+        const el = videoRef.current;
+        if (el) {
+          const prev = el.srcObject as MediaStream | null;
+          if (prev && prev !== stream && typeof prev.getTracks === 'function') {
+            prev.getTracks().forEach((t) => {
+              try {
+                t.stop();
+              } catch {
+                // ignore
+              }
+            });
+          }
+
+          el.srcObject = stream;
+          el.onloadedmetadata = syncVideoToLiveEdge;
+          el.oncanplay = syncVideoToLiveEdge;
+          el.onplaying = () => {
+            clearStallTimer();
+            clearLensGuardTimer();
+            isSwitchingLensRef.current = false;
+            setIsSwitchingLens(false);
+            syncVideoToLiveEdge();
+            if (isMounted && !isStoppedByParentRef.current) {
+              setStatus(mode === 'audio' ? 'Live Audio Active' : 'Live Camera Active');
+            }
+          };
+          el.onstalled = () => {
+            clearStallTimer();
+            stallTimerRef.current = window.setTimeout(() => {
+              if (isMounted && !isStoppedByParentRef.current && videoRef.current) {
+                if (!isSwitchingLensRef.current && (videoRef.current.paused || videoRef.current.readyState < 2)) {
+                  scheduleReconnect('low signal / stalled');
+                }
+              }
+            }, 12000);
+          };
+          el.onwaiting = () => {
+            if (isMounted && !isStoppedByParentRef.current) {
+              setStatus('Buffering stream...');
+            }
+            syncVideoToLiveEdge();
+          };
+          syncVideoToLiveEdge();
+        }
+        setStatus(mode === 'audio' ? 'Live Audio Active' : 'Live Camera Active');
       },
       onStatusChange: (msg) => {
-        if (isMounted) setStatus(msg);
+        if (!isMounted || isStoppedByParentRef.current) return;
+        if (/disconnect|failed|closed|lost|ice failed/i.test(msg)) {
+          deferDisconnect(msg);
+          return;
+        }
+        if (/connected/i.test(msg) && disconnectTimerRef.current !== null) {
+          window.clearTimeout(disconnectTimerRef.current);
+          disconnectTimerRef.current = null;
+        }
+        setStatus(msg);
+      },
+      onConnectionStateChange: (state) => {
+        latestConnectionState = state;
+        if (state === 'connected') {
+          if (disconnectTimerRef.current !== null) {
+            window.clearTimeout(disconnectTimerRef.current);
+            disconnectTimerRef.current = null;
+          }
+        } else if (state === 'disconnected' || state === 'failed') {
+          deferDisconnect(`WebRTC ${state}`);
+        }
       },
       onError: (err) => {
-        if (isMounted) setStatus(`Stream Error: ${err.message}`);
+        if (!isMounted || isStoppedByParentRef.current) return;
+        if (isWaitingForInitialStream()) {
+          console.warn('Live stream startup error during connection grace period:', err);
+          scheduleReconnect(err.message || 'stream error');
+          return;
+        }
+        setStatus(`Stream Error: ${err.message}`);
+        scheduleReconnect(err.message || 'stream error');
       },
-    }).then((session) => {
-      if (isMounted) {
+    })
+      .then((session) => {
+        if (!isMounted || isStoppedByParentRef.current) {
+          session.cleanup();
+          return;
+        }
         peerSessionRef.current = session;
-      } else {
-        session.cleanup();
-      }
-    });
+      })
+      .catch((err) => {
+        if (!isMounted || isStoppedByParentRef.current) return;
+        const msg = err instanceof Error ? err.message : 'failed to start session';
+        if (isWaitingForInitialStream()) {
+          console.warn('Live stream startup error during connection grace period:', err);
+          scheduleReconnect(msg);
+          return;
+        }
+        setStatus(`Stream Error: ${msg}`);
+        scheduleReconnect(msg);
+      });
 
     return () => {
       isMounted = false;
+      clearStallTimer();
+      clearLensGuardTimer();
+      if (disconnectTimerRef.current !== null) {
+        window.clearTimeout(disconnectTimerRef.current);
+        disconnectTimerRef.current = null;
+      }
       if (streamUnsub) {
         try {
           streamUnsub();
@@ -119,50 +326,116 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
         }
         streamUnsub = null;
       }
-      if (peerSessionRef.current) {
-        peerSessionRef.current.cleanup();
-        peerSessionRef.current = null;
-      }
-      if (videoRef.current) {
-        videoRef.current.onloadedmetadata = null;
-        videoRef.current.oncanplay = null;
-        videoRef.current.onplaying = null;
-        videoRef.current.srcObject = null;
-      }
+      teardownSession();
     };
-  }, [device.deviceId, device.pairingCode, parentUid, device.childId, mode, targetCode]);
+  }, [
+    device.deviceId,
+    device.pairingCode,
+    parentUid,
+    device.childId,
+    mode,
+    targetCode,
+    retryTick,
+    syncVideoToLiveEdge,
+    clearStallTimer,
+    clearLensGuardTimer,
+    teardownSession,
+  ]);
 
   const handleSwitchLens = async () => {
-    const nextFacing = facing === 'front' ? 'back' : 'front';
+    if (isSwitchingLens) return;
+    setIsSwitchingLens(true);
+    isSwitchingLensRef.current = true;
+    clearLensGuardTimer();
+    clearStallTimer();
+
+    const previousFacing = facingRef.current;
+    const nextFacing: 'front' | 'back' = previousFacing === 'front' ? 'back' : 'front';
     setFacing(nextFacing);
     facingRef.current = nextFacing;
-    setStatus(`Switching to ${nextFacing} camera...`);
+    reconnectAttemptsRef.current = 0;
+    setStatus('Switching camera...');
 
-    if (peerSessionRef.current) {
-      await peerSessionRef.current.switchCamera(nextFacing);
-    } else if (targetCode) {
-      await sendCmd(targetCode, 'switchCamera', {
-        cameraFacing: nextFacing,
-        parentUid,
-        childId: device.childId,
-      });
+    lensGuardTimerRef.current = window.setTimeout(() => {
+      if (!isStoppedByParentRef.current) {
+        const el = videoRef.current;
+        const stream = el?.srcObject as MediaStream | null;
+        const activeVideoTrack = stream?.getVideoTracks?.()[0];
+        if (!el || !activeVideoTrack || activeVideoTrack.readyState !== 'live' || el.paused || el.readyState < 2) {
+          setStatus('Camera switch is taking longer • Waiting for video...');
+          teardownSession();
+          setRetryTick((t) => t + 1);
+        } else {
+          setStatus('Live Camera Active');
+        }
+        isSwitchingLensRef.current = false;
+        setIsSwitchingLens(false);
+      }
+    }, 5000);
+
+    try {
+      if (peerSessionRef.current) {
+        await peerSessionRef.current.switchCamera(nextFacing);
+      } else if (targetCode) {
+        await sendCmd(targetCode, 'switchCamera', {
+          cameraFacing: nextFacing,
+          mode,
+          parentUid,
+          childId: device.childId,
+        });
+      } else {
+        throw new Error('No device pairing code available');
+      }
+      syncVideoToLiveEdge();
+    } catch (error) {
+      clearLensGuardTimer();
+      isSwitchingLensRef.current = false;
+      setIsSwitchingLens(false);
+      setFacing(previousFacing);
+      facingRef.current = previousFacing;
+      setStatus(`Unable to switch camera: ${error instanceof Error ? error.message : 'Unknown error'}`);
     }
+  };
+
+  const handleToggleMute = () => {
+    const nextMuted = !isMuted;
+    setIsMuted(nextMuted);
+    if (videoRef.current) {
+      videoRef.current.muted = nextMuted;
+    }
+    syncVideoToLiveEdge();
   };
 
   const handleClose = () => {
     isStoppedByParentRef.current = true;
-    if (peerSessionRef.current) {
-      peerSessionRef.current.cleanup();
-      peerSessionRef.current = null;
-    }
+    teardownSession();
     onClose();
   };
 
+  const isTransientRecovery = /reconnecting|buffering|switching/i.test(status);
+  const isErrorOrStopped = !isTransientRecovery && /error|disconnect|stopped|low signal/i.test(status);
+  const isLiveActive = !isTransientRecovery && !isErrorOrStopped && /active/i.test(status);
+
   return (
-    <div className="fixed inset-0 bg-black/90 flex flex-col items-center justify-center z-50 p-4">
+    <div
+      onClick={syncVideoToLiveEdge}
+      className="fixed inset-0 bg-black/90 flex flex-col items-center justify-center z-50 p-4"
+    >
       {/* Status Badge */}
-      <div className="absolute top-6 px-4 py-1.5 bg-emerald-500/20 border border-emerald-500/50 rounded-full text-emerald-300 text-xs font-bold flex items-center gap-2">
-        <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+      <div
+        className={`absolute top-6 px-4 py-1.5 rounded-full text-xs font-bold flex items-center gap-2 border ${
+          isErrorOrStopped
+            ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+            : isLiveActive
+            ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+            : 'bg-amber-500/20 border-amber-500/50 text-amber-200'
+        }`}
+      >
+        <span
+          className={`w-2 h-2 rounded-full animate-pulse ${
+            isErrorOrStopped ? 'bg-rose-400' : isLiveActive ? 'bg-emerald-400' : 'bg-amber-400'
+          }`}
+        />
         <span>{status}</span>
       </div>
 
@@ -174,8 +447,8 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
           playsInline
           muted={isMuted}
           className={`w-full h-full object-contain transition-all duration-200 ${
-            mode === 'audio' ? 'opacity-0 absolute inset-0' : ''
-          } ${mode === 'camera' && lowLightBoost ? 'brightness-125 contrast-110' : ''}`}
+            mode === 'audio' ? 'opacity-0 absolute inset-0 pointer-events-none' : ''
+          } ${mode === 'camera' && lowLightBoost ? 'brightness-105 contrast-125 saturate-110' : ''}`}
         />
         {mode === 'audio' && (
           <div className="flex flex-col items-center gap-3 text-center px-6">
@@ -192,7 +465,11 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
       <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
         <button
           type="button"
-          onClick={() => setMode('camera')}
+          onClick={() => {
+            reconnectAttemptsRef.current = 0;
+            setMode('camera');
+            setRetryTick((t) => t + 1);
+          }}
           className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border transition-all ${
             mode === 'camera'
               ? 'bg-emerald-600 border-emerald-500 text-white'
@@ -205,7 +482,10 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
 
         <button
           type="button"
-          onClick={() => setMode('audio')}
+          onClick={() => {
+            reconnectAttemptsRef.current = 0;
+            setMode('audio');
+          }}
           className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border transition-all ${
             mode === 'audio'
               ? 'bg-emerald-600 border-emerald-500 text-white'
@@ -219,10 +499,11 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
         {mode === 'camera' && (
           <button
             type="button"
+            disabled={isSwitchingLens}
             onClick={handleSwitchLens}
-            className="flex items-center gap-2 px-4 py-2.5 bg-white/10 hover:bg-white/20 text-white rounded-xl transition-all text-xs font-bold border border-white/10"
+            className="flex items-center gap-2 px-4 py-2.5 bg-white/10 hover:bg-white/20 disabled:opacity-50 text-white rounded-xl transition-all text-xs font-bold border border-white/10"
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className={`w-4 h-4 ${isSwitchingLens ? 'animate-spin' : ''}`} />
             <span>Switch Lens ({facing})</span>
           </button>
         )}
@@ -244,10 +525,14 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
 
         <button
           type="button"
-          onClick={() => setIsMuted((m) => !m)}
+          onClick={handleToggleMute}
           className="flex items-center gap-2 px-4 py-2.5 bg-white/10 hover:bg-white/20 text-white rounded-xl transition-all text-xs font-bold border border-white/10"
         >
-          {isMuted ? <VolumeX className="w-4 h-4 text-rose-400" /> : <Volume2 className="w-4 h-4 text-emerald-400" />}
+          {isMuted ? (
+            <VolumeX className="w-4 h-4 text-rose-400" />
+          ) : (
+            <Volume2 className="w-4 h-4 text-emerald-400" />
+          )}
           <span>{isMuted ? 'Unmute' : 'Mute'}</span>
         </button>
 

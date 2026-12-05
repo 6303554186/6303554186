@@ -25,7 +25,6 @@ import {
   ScreenFrameData,
   WebRTCSignalingSession 
 } from '../services/webrtc';
-import { sendCmd } from '../services/firebase';
 
 interface ScreenMirrorViewProps {
   devices: ParentChildDevice[];
@@ -41,6 +40,8 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
   parentUid = 'parent_console',
 }) => {
   const currentDevice = selectedDevice || devices[0];
+  const currentDeviceRef = useRef(currentDevice);
+  currentDeviceRef.current = currentDevice;
   
   // Controls & States
   const [isMirroring, setIsMirroring] = useState(true);
@@ -48,7 +49,6 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
   const [isWaitingForStream, setIsWaitingForStream] = useState(false);
   const [connectionState, setConnectionState] = useState<'connecting' | 'connected' | 'waiting' | 'reconnecting'>('connecting');
   const [statusMessage, setStatusMessage] = useState('Initiating screen stream connection…');
-  const [retryCount, setRetryCount] = useState(0);
   const [snapshotTaken, setSnapshotTaken] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   
@@ -57,12 +57,16 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
   const [activeApp, setActiveApp] = useState<string>('Home Screen');
   const [lastFrameTime, setLastFrameTime] = useState<number | null>(null);
   const [frameCounter, setFrameCounter] = useState(0);
+  const [clockNow, setClockNow] = useState(() => Date.now());
 
   // References
   const videoRef = useRef<HTMLVideoElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const sessionRef = useRef<WebRTCSignalingSession | null>(null);
   const hasReceivedStreamRef = useRef(false);
+  const webrtcStreamActiveRef = useRef(false);
+  const streamSessionGenerationRef = useRef(0);
+  const lastRtdbFrameRef = useRef<{ frame: string; timestamp?: number } | null>(null);
   const rtdbUnsubRef = useRef<(() => void) | null>(null);
   const threeSecondTimerRef = useRef<any>(null);
 
@@ -72,6 +76,9 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
 
   // Stop all active streams and listeners
   const cleanupStream = useCallback(() => {
+    streamSessionGenerationRef.current += 1;
+    webrtcStreamActiveRef.current = false;
+    lastRtdbFrameRef.current = null;
     if (threeSecondTimerRef.current) {
       clearTimeout(threeSecondTimerRef.current);
       threeSecondTimerRef.current = null;
@@ -91,16 +98,30 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
     }
   }, []);
 
+  useEffect(() => {
+    if (lastFrameTime === null) return;
+    const timer = window.setInterval(() => setClockNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [lastFrameTime]);
+
   // Main stream subscription logic: WebRTC + Firebase RTDB
   const startStreamListening = useCallback(() => {
-    if (!currentDevice || !isMirroring) return;
+    const device = currentDeviceRef.current;
+    if (!device || !isMirroring) return;
 
     cleanupStream();
+    const sessionGeneration = streamSessionGenerationRef.current;
+    const code = (device.pairingCode || '').trim();
+    const streamDeviceId = device.deviceId || device.childId || code;
 
     hasReceivedStreamRef.current = false;
     setIsWaitingForStream(false);
     setConnectionState('connecting');
-    setStatusMessage(`Connecting to /devices/${pairingCode}/screen & WebRTC screen session…`);
+    setStreamSource('none');
+    setScreenData(null);
+    setLastFrameTime(null);
+    setFrameCounter(0);
+    setStatusMessage(`Connecting to /devices/${code}/screen & WebRTC screen session…`);
 
     // Requirement: If no live screen stream is received within 3 seconds,
     // display fallback status: 'Waiting for child device screen stream...' with a retry connection button
@@ -114,48 +135,73 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
     }, 3000);
 
     // 1. Listen to live screen frame feeds from Firebase RTDB at /devices/{pairingCode}/screen
-    const cleanCode = pairingCode.trim();
-    if (cleanCode) {
-      const unsub = subscribeToDeviceScreen(cleanCode, (data) => {
-        if (data && (data.frame || data.status === 'streaming')) {
-          hasReceivedStreamRef.current = true;
-          setIsWaitingForStream(false);
-          setConnectionState('connected');
-          setStreamSource('rtdb');
-          setScreenData(prev => {
-            if (prev?.frame === data.frame && prev?.status === data.status && prev?.activeApp === data.activeApp) return prev;
-            return data;
-          });
-          setLastFrameTime(prev => {
-            const now = Date.now();
-            if (prev && now - prev < 500) return prev; // Rate limit to 2 FPS for metadata
-            return now;
-          });
-          setFrameCounter((prev) => prev + 1);
-          if (data.activeApp) {
-            setActiveApp(prev => prev === data.activeApp ? prev : (data.activeApp || 'Home Screen'));
+    if (code) {
+      const unsub = subscribeToDeviceScreen(code, (data: ScreenFrameData) => {
+        const timestamp = typeof data?.timestamp === 'number' && Number.isFinite(data.timestamp)
+          ? (data.timestamp < 1_000_000_000_000 ? data.timestamp * 1000 : data.timestamp)
+          : Date.now();
+        const frameAge = Date.now() - timestamp;
+
+        if (
+          typeof data?.frame !== 'string' ||
+          data.frame.length === 0 ||
+          frameAge < -5_000 ||
+          frameAge > 10_000
+        ) {
+          if (webrtcStreamActiveRef.current) return;
+          if (hasReceivedStreamRef.current) {
+            hasReceivedStreamRef.current = false;
+            setIsWaitingForStream(true);
+            setConnectionState('waiting');
+            setStatusMessage('Waiting for child device screen stream...');
           }
-          setStatusMessage('Live screen frames streaming from Firebase RTDB');
+          setScreenData(null);
+          setLastFrameTime(null);
+          setStreamSource('none');
+          return;
         }
+
+        if (webrtcStreamActiveRef.current) return;
+        hasReceivedStreamRef.current = true;
+        setIsWaitingForStream(false);
+        setConnectionState('connected');
+        setStreamSource('rtdb');
+        setScreenData(data);
+        setLastFrameTime(timestamp);
+
+        const previousFrame = lastRtdbFrameRef.current;
+        if (previousFrame?.frame !== data.frame || previousFrame?.timestamp !== data.timestamp) {
+          lastRtdbFrameRef.current = { frame: data.frame, timestamp: data.timestamp };
+          setFrameCounter((prev) => prev + 1);
+        }
+        if (data.activeApp) {
+          setActiveApp(prev => prev === data.activeApp ? prev : (data.activeApp || 'Home Screen'));
+        }
+        setStatusMessage('Live screen frames streaming from Firebase RTDB');
       });
       rtdbUnsubRef.current = unsub;
     }
 
     // 2. Also initialize WebRTC screen stream signaling
-    startParentScreenShareSession(deviceId, parentUid, currentDevice.childId, {
+    startParentScreenShareSession(streamDeviceId, parentUid, device.childId, {
+      pairingCode: code,
+      isCancelled: () => streamSessionGenerationRef.current !== sessionGeneration,
       onStream: (remoteStream) => {
         console.log('WebRTC live screen media track received successfully from child device');
+        webrtcStreamActiveRef.current = true;
         hasReceivedStreamRef.current = true;
         setIsWaitingForStream(false);
         setConnectionState('connected');
         setStreamSource('webrtc');
         setStatusMessage('Live WebRTC screen stream connected');
 
-        if (videoRef.current) {
-          videoRef.current.srcObject = remoteStream;
-          videoRef.current
-            .play()
-            .catch((err) => console.warn('HTML5 screen video auto-play blocked or failed:', err));
+        const video = videoRef.current;
+        if (video && video.srcObject !== remoteStream) {
+          video.srcObject = remoteStream;
+          void video.play().catch((err: unknown) => {
+            if (err instanceof Error && err.name === 'AbortError') return;
+            console.warn('HTML5 screen video auto-play blocked or failed:', err);
+          });
         }
       },
       onStatusChange: (status) => {
@@ -176,21 +222,16 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
         console.warn('WebRTC screen session error:', err);
       },
     }).then((session) => {
+      if (streamSessionGenerationRef.current !== sessionGeneration) {
+        session.cleanup();
+        return;
+      }
       sessionRef.current = session;
     }).catch((err) => {
       console.warn('Screen share initialization exception:', err);
     });
 
-  }, [
-    currentDevice?.childId, 
-    currentDevice?.pairingCode, 
-    currentDevice?.deviceId,
-    isMirroring, 
-    pairingCode, 
-    deviceId, 
-    parentUid, 
-    cleanupStream
-  ]);
+  }, [isMirroring, parentUid, cleanupStream]);
 
   // Launch stream listening whenever current device or mirroring toggle changes
   useEffect(() => {
@@ -205,11 +246,17 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
     return () => {
       cleanupStream();
     };
-  }, [currentDevice?.childId, isMirroring, startStreamListening, cleanupStream]);
+  }, [
+    currentDevice?.childId,
+    currentDevice?.pairingCode,
+    currentDevice?.deviceId,
+    isMirroring,
+    startStreamListening,
+    cleanupStream,
+  ]);
 
   // Handle Retry Connection
   const handleRetryConnection = useCallback(() => {
-    setRetryCount((prev) => prev + 1);
     setStatusMessage('Retrying connection to child device screen…');
     startStreamListening();
   }, [startStreamListening]);
@@ -217,35 +264,32 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
   // Handle Parent toggle for Screen Mirroring (updates RTDB status: 'mirroring' vs 'standby')
   const handleToggleMirroring = useCallback(async (targetState: boolean) => {
     setIsMirroring(targetState);
-    if (pairingCode) {
+    const code = (currentDeviceRef.current?.pairingCode || '').trim();
+    if (code) {
       try {
         if (targetState) {
-          await updateDeviceScreen(pairingCode, {
+          await updateDeviceScreen(code, {
             status: 'mirroring',
             isSharing: true,
             command: 'startScreenShare',
             commandId: `cmd_${Date.now()}`,
           });
-          await sendCmd(pairingCode, 'startScreenShare', { parentUid }).catch(() => {});
         } else {
-          await updateDeviceScreen(pairingCode, {
+          await updateDeviceScreen(code, {
             status: 'standby',
             isSharing: false,
             command: 'stopScreenShare',
             commandId: `cmd_${Date.now()}`,
           });
-          await sendCmd(pairingCode, 'stopScreenShare', { parentUid }).catch(() => {});
         }
       } catch (err) {
         console.warn('Error syncing screen mirror state to RTDB:', err);
       }
     }
     if (targetState) {
-      setRetryCount((prev) => prev + 1);
       setStatusMessage('Requesting screen mirror feed from child device…');
-      startStreamListening();
     }
-  }, [pairingCode, startStreamListening, parentUid]);
+  }, []);
 
   // Snapshot Capture handler
   const handleTakeSnapshot = useCallback(() => {
@@ -308,7 +352,13 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
     );
   }
 
-  const isLiveStreamActive = (streamSource === 'webrtc' || (streamSource === 'rtdb' && !!screenData?.frame)) && !isWaitingForStream;
+  const frameAge = lastFrameTime === null ? Infinity : clockNow - lastFrameTime;
+  const isRtdbFrameFresh = frameAge >= -5_000 && frameAge <= 10_000;
+  const isWaitingForDisplay = isWaitingForStream ||
+    (streamSource === 'rtdb' && lastFrameTime !== null && !isRtdbFrameFresh);
+  const isLiveStreamActive =
+    (streamSource === 'webrtc' || (streamSource === 'rtdb' && !!screenData?.frame && isRtdbFrameFresh)) &&
+    !isWaitingForDisplay;
 
   return (
     <div ref={containerRef} className="space-y-6">
@@ -407,7 +457,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
                 className={`w-2.5 h-2.5 rounded-full ${
                   isLiveStreamActive
                     ? 'bg-emerald-400 animate-pulse shadow-[0_0_8px_#34d399]'
-                    : isWaitingForStream
+                    : isWaitingForDisplay
                     ? 'bg-amber-400 animate-ping'
                     : 'bg-amber-400'
                 }`}
@@ -415,7 +465,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
               <span className={`font-semibold ${isLiveStreamActive ? 'text-emerald-300' : 'text-amber-300'}`}>
                 {isLiveStreamActive
                   ? (streamSource === 'webrtc' ? 'Live WebRTC Screen Feed' : 'Live RTDB Screen Feed')
-                  : isWaitingForStream
+                  : isWaitingForDisplay
                   ? 'Waiting for Child Stream…'
                   : 'Connecting Signaling…'}
               </span>
@@ -457,9 +507,6 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
                   autoPlay
                   playsInline
                   muted
-                  onLoadedMetadata={() => {
-                    videoRef.current?.play().catch(() => {});
-                  }}
                   className={`absolute inset-0 w-full h-full object-contain bg-black transition-opacity duration-300 ${
                     streamSource === 'webrtc' && isLiveStreamActive ? 'opacity-100 z-10' : 'opacity-0 pointer-events-none'
                   }`}
@@ -486,7 +533,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
                     If no live screen stream is received within 3 seconds,
                     display a fallback status: 'Waiting for child device screen stream...' 
                     with a retry connection button instead of mock YouTube content */}
-                {isWaitingForStream && !isLiveStreamActive && isMirroring && (
+                {isWaitingForDisplay && !isLiveStreamActive && isMirroring && (
                   <div className="absolute inset-0 z-20 p-5 flex flex-col items-center justify-center text-center bg-[#0d1a16] text-[#f4f8f5] animate-in fade-in duration-300">
                     
                     {/* Pulsing Radar Icon */}
@@ -540,7 +587,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
                 )}
 
                 {/* 4. Connecting initial state (< 3 seconds) */}
-                {!isWaitingForStream && !isLiveStreamActive && isMirroring && (
+                {!isWaitingForDisplay && !isLiveStreamActive && isMirroring && (
                   <div className="absolute inset-0 z-20 flex flex-col items-center justify-center p-6 text-center bg-[#0d1a16] text-[#f4f8f5]">
                     <div className="w-14 h-14 rounded-2xl bg-emerald-950/80 border border-emerald-500/30 flex items-center justify-center text-emerald-400 mb-3 animate-pulse">
                       <Cast className="w-7 h-7 text-emerald-400" />
