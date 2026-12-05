@@ -60,7 +60,7 @@
         <!-- 1. Location & Telemetry Foreground Service (API 34 Type: location) -->
         <service
             android:name=".service.LocationForegroundService"
-            android:enabled="true"
+            android:enabled="false"
             android:exported="false"
             android:foregroundServiceType="location" />
 
@@ -68,7 +68,8 @@
         <service
             android:name=".service.KidGuardAccessibilityService"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
-            android:exported="true">
+            android:exported="true"
+            android:enabled="false">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
@@ -113,21 +114,21 @@
         <!-- Real MediaProjection Screen Streaming Service (API 34 Type: mediaProjection) -->
         <service
             android:name=".service.MediaProjectionForegroundService"
-            android:enabled="true"
+            android:enabled="false"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
 
         <!-- Real Audio Microphone Capture Service (API 34 Type: microphone) -->
         <service
             android:name=".service.AudioCaptureService"
-            android:enabled="true"
+            android:enabled="false"
             android:exported="false"
             android:foregroundServiceType="microphone" />
 
         <!-- Real WebRTC Signaling & Streaming Service (API 34 Type: camera|microphone|mediaProjection) -->
         <service
             android:name=".service.WebRTCSignalingService"
-            android:enabled="true"
+            android:enabled="false"
             android:exported="false"
             android:foregroundServiceType="camera|microphone|mediaProjection" />
 
@@ -135,7 +136,8 @@
         <service
             android:name=".service.KidGuardNotifListener"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
-            android:exported="true">
+            android:exported="true"
+            android:enabled="false">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
