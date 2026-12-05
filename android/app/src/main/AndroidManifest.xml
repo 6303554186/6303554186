@@ -114,7 +114,7 @@
         <!-- Real MediaProjection Screen Streaming Service (API 34 Type: mediaProjection) -->
         <service
             android:name=".service.MediaProjectionForegroundService"
-            android:enabled="false"
+            android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
 

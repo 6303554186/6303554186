@@ -1,0 +1,123 @@
+package com.kidguard.app.plugin;
+
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.media.projection.MediaProjectionManager;
+import android.os.Build;
+import androidx.activity.result.ActivityResult;
+import androidx.core.content.ContextCompat;
+import com.getcapacitor.ActivityCallback;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.kidguard.app.service.MediaProjectionForegroundService;
+
+@CapacitorPlugin(name = "NativeScreenCapture")
+public class NativeScreenCapturePlugin extends Plugin {
+
+    private BroadcastReceiver screenCaptureReceiver;
+
+    @Override
+    public void load() {
+        IntentFilter filter = new IntentFilter(MediaProjectionForegroundService.ACTION_EVENT);
+        filter.addAction(MediaProjectionForegroundService.ACTION_FRAME);
+        screenCaptureReceiver =
+            new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (MediaProjectionForegroundService.ACTION_FRAME.equals(intent.getAction())) {
+                        JSObject frame = new JSObject();
+                        String jpeg = intent.getStringExtra(MediaProjectionForegroundService.EXTRA_FRAME);
+                        frame.put("dataUrl", "data:image/jpeg;base64," + jpeg);
+                        frame.put("timestamp", intent.getLongExtra(MediaProjectionForegroundService.EXTRA_TIMESTAMP, 0));
+                        notifyListeners("frame", frame);
+                        return;
+                    }
+
+                    JSObject event = new JSObject();
+                    event.put("status", intent.getStringExtra(MediaProjectionForegroundService.EXTRA_STATUS));
+                    String message = intent.getStringExtra(MediaProjectionForegroundService.EXTRA_MESSAGE);
+                    if (message != null) event.put("message", message);
+                    notifyListeners("status", event);
+                }
+            };
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            getContext().registerReceiver(screenCaptureReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            getContext().registerReceiver(screenCaptureReceiver, filter);
+        }
+    }
+
+    @PluginMethod
+    public void startCapture(PluginCall call) {
+        MediaProjectionManager manager =
+            (MediaProjectionManager) getContext().getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+        if (manager == null) {
+            call.reject("Android screen capture is unavailable on this device.");
+            return;
+        }
+        startActivityForResult(call, manager.createScreenCaptureIntent(), "handleProjectionConsent");
+    }
+
+    @ActivityCallback
+    private void handleProjectionConsent(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        if (result.getResultCode() != android.app.Activity.RESULT_OK || result.getData() == null) {
+            JSObject denied = new JSObject();
+            denied.put("started", false);
+            denied.put("status", "denied");
+            call.resolve(denied);
+            notifyStatus("denied", null);
+            return;
+        }
+
+        Intent serviceIntent = new Intent(getContext(), MediaProjectionForegroundService.class);
+        serviceIntent.setAction(MediaProjectionForegroundService.ACTION_START);
+        serviceIntent.putExtra(MediaProjectionForegroundService.EXTRA_RESULT_CODE, result.getResultCode());
+        serviceIntent.putExtra(MediaProjectionForegroundService.EXTRA_RESULT_DATA, result.getData());
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.startForegroundService(getContext(), serviceIntent);
+            } else {
+                getContext().startService(serviceIntent);
+            }
+            JSObject started = new JSObject();
+            started.put("started", true);
+            started.put("status", "starting");
+            call.resolve(started);
+        } catch (RuntimeException error) {
+            call.reject("Unable to start screen sharing: " + error.getMessage(), error);
+        }
+    }
+
+    @PluginMethod
+    public void stopCapture(PluginCall call) {
+        Intent serviceIntent = new Intent(getContext(), MediaProjectionForegroundService.class);
+        serviceIntent.setAction(MediaProjectionForegroundService.ACTION_STOP);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            getContext().stopService(new Intent(getContext(), MediaProjectionForegroundService.class));
+        } else {
+            getContext().startService(serviceIntent);
+        }
+        call.resolve();
+    }
+
+    private void notifyStatus(String status, String message) {
+        JSObject event = new JSObject();
+        event.put("status", status);
+        if (message != null) event.put("message", message);
+        notifyListeners("status", event);
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        if (screenCaptureReceiver != null) {
+            getContext().unregisterReceiver(screenCaptureReceiver);
+            screenCaptureReceiver = null;
+        }
+    }
+}

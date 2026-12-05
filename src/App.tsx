@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback, Component, ErrorInfo, ReactNode } from 'react';
+import { Capacitor } from '@capacitor/core';
 import {
   Shield,
   Smartphone,
@@ -48,7 +49,8 @@ import {
   detectDeviceName,
   syncDeviceName
 } from './services/firebase';
-import { startChildWebRTCSession, startChildScreenShareSession } from './services/webrtc';
+import { startChildWebRTCSession, startChildScreenShareSession, updateDeviceScreen } from './services/webrtc';
+import { NativeScreenCapture } from './services/nativeScreenCapture';
 import { pushNotif } from './services/notifPipeline';
 import { ref, update, set, onDisconnect, get } from 'firebase/database';
 import { ParentChildDevice, ConsoleNavSection, DeviceTelemetryData } from './types';
@@ -1148,6 +1150,83 @@ const AppContent: React.FC = () => {
 
     let active = true;
     let cleanupFn: (() => void) | null = null;
+
+    if (Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('NativeScreenCapture')) {
+      const listenerHandles: { remove: () => Promise<void> }[] = [];
+      const startNativeScreenCapture = async () => {
+        try {
+          const frameHandle = await NativeScreenCapture.addListener('frame', (frame) => {
+            if (!active || !frame.dataUrl || !database) return;
+            void updateDeviceScreen(pairingCode, {
+              frame: frame.dataUrl,
+              timestamp: frame.timestamp,
+              status: 'streaming',
+              isSharing: true,
+              fps: 1,
+              source: 'native_media_projection',
+            }).catch((error: unknown) => {
+              console.error('[KidGuard] Failed to sync screen frame:', error);
+              setChildScreenStatus('Error: Unable to sync screen frame');
+            });
+          });
+          if (!active) {
+            await frameHandle.remove();
+            return;
+          }
+          listenerHandles.push(frameHandle);
+
+          const statusHandle = await NativeScreenCapture.addListener('status', (event) => {
+            if (!active) return;
+            if (event.status === 'started') {
+              setChildScreenStatus('Screen sharing is active');
+            } else if (event.status === 'stopped') {
+              setChildScreenStatus('Screen sharing stopped');
+              setScreenMirrorActive(false);
+            } else if (event.status === 'denied') {
+              setChildScreenStatus('Screen sharing permission denied');
+              setScreenMirrorActive(false);
+            } else if (event.status === 'error') {
+              const message = event.message || 'Screen sharing failed';
+              setChildScreenStatus(`Error: ${message}`);
+              showToast(`Screen Error: ${message}`);
+              setScreenMirrorActive(false);
+            }
+          });
+          if (!active) {
+            await statusHandle.remove();
+            return;
+          }
+          listenerHandles.push(statusHandle);
+          if (!active) return;
+
+          setChildScreenStatus('Requesting Android screen sharing permission…');
+          const result = await NativeScreenCapture.startCapture();
+          if (!active && result.started) {
+            await NativeScreenCapture.stopCapture();
+          } else if (active && !result.started) {
+            setChildScreenStatus('Screen sharing permission denied');
+            setScreenMirrorActive(false);
+          }
+        } catch (error) {
+          if (!active) return;
+          const message = error instanceof Error ? error.message : 'Failed to start screen sharing';
+          setChildScreenStatus(`Error: ${message}`);
+          showToast(`Screen Error: ${message}`);
+          setScreenMirrorActive(false);
+        }
+      };
+
+      void startNativeScreenCapture();
+      return () => {
+        active = false;
+        listenerHandles.forEach((handle) => {
+          void handle.remove();
+        });
+        void NativeScreenCapture.stopCapture().catch((error: unknown) => {
+          console.error('[KidGuard] Failed to stop native screen capture:', error);
+        });
+      };
+    }
 
     const runScreenSession = async () => {
       let streamToUse = screenStreamRef.current;
