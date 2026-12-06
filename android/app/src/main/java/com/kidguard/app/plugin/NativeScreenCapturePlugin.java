@@ -19,6 +19,7 @@ import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 import com.getcapacitor.PermissionState;
 import com.kidguard.app.service.CameraForegroundService;
+import com.kidguard.app.service.HeartbeatForegroundService;
 import com.kidguard.app.service.MediaProjectionForegroundService;
 
 @CapacitorPlugin(
@@ -157,6 +158,44 @@ public class NativeScreenCapturePlugin extends Plugin {
     @PluginMethod
     public void stopCameraService(PluginCall call) {
         getContext().stopService(new Intent(getContext(), CameraForegroundService.class));
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void startHeartbeatService(PluginCall call) {
+        String pairingCode = call.getString("pairingCode");
+        String idToken = call.getString("idToken");
+        String refreshToken = call.getString("refreshToken");
+        String apiKey = call.getString("apiKey");
+        if (pairingCode == null || pairingCode.trim().isEmpty() ||
+                idToken == null || idToken.trim().isEmpty() ||
+                refreshToken == null || refreshToken.trim().isEmpty() ||
+                apiKey == null || apiKey.trim().isEmpty()) {
+            call.reject("Authenticated heartbeat configuration is missing.");
+            return;
+        }
+
+        Intent serviceIntent = new Intent(getContext(), HeartbeatForegroundService.class);
+        serviceIntent.setAction(HeartbeatForegroundService.ACTION_START);
+        serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_CODE, pairingCode);
+        serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_TOKEN, idToken);
+        serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_REFRESH_TOKEN, refreshToken);
+        serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_API_KEY, apiKey);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.startForegroundService(getContext(), serviceIntent);
+            } else {
+                getContext().startService(serviceIntent);
+            }
+            call.resolve();
+        } catch (RuntimeException error) {
+            call.reject("Unable to start the device heartbeat service: " + error.getMessage(), error);
+        }
+    }
+
+    @PluginMethod
+    public void stopHeartbeatService(PluginCall call) {
+        getContext().stopService(new Intent(getContext(), HeartbeatForegroundService.class));
         call.resolve();
     }
 

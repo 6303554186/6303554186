@@ -126,6 +126,13 @@
             android:stopWithTask="false"
             android:foregroundServiceType="camera|microphone|mediaProjection" />
 
+        <service
+            android:name=".service.HeartbeatForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="dataSync" />
+
         <!-- Real Audio Microphone Capture Service (API 34 Type: microphone) -->
         <service
             android:name=".service.AudioCaptureService"

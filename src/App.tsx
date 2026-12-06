@@ -177,6 +177,14 @@ const stopNativeCameraService = () => {
   }
 };
 
+const stopNativeHeartbeatService = () => {
+  if (Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('NativeScreenCapture')) {
+    void NativeScreenCapture.stopHeartbeatService().catch((error: unknown) => {
+      console.error('[KidGuard] Failed to stop native heartbeat service:', error);
+    });
+  }
+};
+
 const stopNativeScreenCapture = () => {
   if (Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('NativeScreenCapture')) {
     void NativeScreenCapture.stopCapture().catch((error: unknown) => {
@@ -472,6 +480,39 @@ const AppContent: React.FC = () => {
       syncDeviceName(pairingCode, deviceModel).catch(() => {});
     }
   }, [selectedRole, pairingCode, deviceModel]);
+
+  useEffect(() => {
+    if (
+      selectedRole !== 'child' ||
+      !pairingCode ||
+      Capacitor.getPlatform() !== 'android' ||
+      !Capacitor.isPluginAvailable('NativeScreenCapture')
+    ) {
+      return;
+    }
+
+    let active = true;
+    const startHeartbeat = async () => {
+      try {
+        const credentials = await getNativeStreamingCredentials();
+        if (!active) return;
+        await NativeScreenCapture.startHeartbeatService({
+          pairingCode,
+          idToken: credentials.idToken,
+          refreshToken: credentials.refreshToken,
+          apiKey: credentials.apiKey,
+        });
+      } catch (error) {
+        if (active) console.error('[KidGuard] Failed to start native heartbeat service:', error);
+      }
+    };
+
+    void startHeartbeat();
+    return () => {
+      active = false;
+      stopNativeHeartbeatService();
+    };
+  }, [selectedRole, pairingCode]);
 
   useEffect(() => {
     if (selectedRole !== 'child' || !navigator.wakeLock) return;
@@ -1589,6 +1630,7 @@ const AppContent: React.FC = () => {
   const handleSignOut = async () => {
     cleanupAudioWebRTC();
     stopNativeCameraService();
+    stopNativeHeartbeatService();
     screenCaptureDesiredRef.current = false;
     stopNativeScreenCapture();
     cleanupCameraHardware();
@@ -1614,6 +1656,7 @@ const AppContent: React.FC = () => {
   const handleSwitchRole = () => {
     cleanupAudioWebRTC();
     stopNativeCameraService();
+    stopNativeHeartbeatService();
     screenCaptureDesiredRef.current = false;
     stopNativeScreenCapture();
     cleanupCameraHardware();

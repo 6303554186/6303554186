@@ -75,11 +75,14 @@ export const getNativeStreamingCredentials = async () => {
   if (typeof refreshToken !== "string" || !refreshToken) {
     throw new Error("Firebase refresh credentials are unavailable for native streaming.");
   }
+  const idToken = await user.getIdToken();
+  if (!idToken) throw new Error("Firebase ID token is unavailable for native streaming.");
   const databaseURL = db.app.options.databaseURL;
   if (!databaseURL) throw new Error("Firebase Realtime Database URL is unavailable for native streaming.");
 
   return {
     uid: user.uid,
+    idToken,
     refreshToken,
     apiKey: firebaseConfig.apiKey,
     databaseURL,

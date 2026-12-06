@@ -36,6 +36,13 @@ export interface NativeStreamingOptions {
   cameraFacing?: string;
 }
 
+export interface NativeHeartbeatOptions {
+  pairingCode: string;
+  idToken: string;
+  refreshToken: string;
+  apiKey: string;
+}
+
 export interface NativeSwitchCameraOptions {
   cameraFacing: 'front' | 'back';
   commandId?: string;
@@ -44,6 +51,8 @@ export interface NativeSwitchCameraOptions {
 interface NativeScreenCapturePlugin {
   requestCameraNotificationPermission(): Promise<{ granted: boolean }>;
   requestStreamingPermissions(): Promise<{ granted: boolean }>;
+  startHeartbeatService(options: NativeHeartbeatOptions): Promise<void>;
+  stopHeartbeatService(): Promise<void>;
   startCameraService(options: NativeStreamingOptions): Promise<void>;
   stopCameraService(): Promise<void>;
   switchCamera(options: NativeSwitchCameraOptions): Promise<void>;
