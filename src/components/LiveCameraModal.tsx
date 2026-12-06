@@ -41,10 +41,9 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
     }
   }, [mode]);
 
-  const targetCode = String(device.pairingCode || device.deviceId || '')
+  const targetCode = String(device.deviceId || device.pairingCode || '')
     .trim()
-    .toUpperCase()
-    .replace(/^DEV_|^CHILD_/i, '');
+    .toUpperCase();
 
   const syncVideoToLiveEdge = useCallback(() => {
     const el = videoRef.current;
@@ -202,7 +201,7 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
       });
     }
 
-    startParentWebRTCSession(device.deviceId, parentUid, device.childId, {
+    startParentWebRTCSession(device.deviceId || device.pairingCode || '', parentUid, device.childId, {
       pairingCode: device.pairingCode,
       mode,
       cameraFacing: facingRef.current,

@@ -85,28 +85,66 @@ export const claimCode = async (code: string, parentUid: string) => {
   return data;
 };
 
-export const startHeartbeat = (code: string) => {
-  const c = norm(code);
-  if (!c) return () => {};
+export const startHeartbeat = (deviceId: string) => {
+  const id = norm(deviceId);
+  if (!id) return () => {};
   let cancelled = false;
   let intervalId: number | undefined;
-  let onRef: ReturnType<typeof pathRef> | undefined;
+  let onRefs: ReturnType<typeof pathRef>[] = [];
+  let registeredParentUid = "";
   void ensureAuthenticatedUser().then(() => {
     if (cancelled) return;
-    const heartbeatRef = pathRef(c, "online");
-    onRef = heartbeatRef;
-    onDisconnect(heartbeatRef).set(false).catch((error) => console.error("RTDB disconnect setup failed:", error));
-    const beat = () => {
-      set(heartbeatRef, true).catch((error) => console.error("RTDB heartbeat failed:", error));
-      update(pathRef(c), { online: true, ts: Date.now() }).catch((error) => console.error("RTDB heartbeat failed:", error));
+    const presenceRef = pathRef(id, "presence/online");
+    const onlineRef = pathRef(id, "online");
+    onRefs = [presenceRef, onlineRef];
+    onRefs.forEach((heartbeatRef) =>
+      onDisconnect(heartbeatRef).set(false).catch((error) => console.error("RTDB disconnect setup failed:", error))
+    );
+    const beat = async () => {
+      const now = Date.now();
+      await update(pathRef(id), {
+        online: true,
+        isOnline: true,
+        ts: now,
+        lastHeartbeat: now,
+        presence: { online: true, heartbeatAt: now, lastSeen: now },
+      }).catch((error) => console.error("RTDB heartbeat failed:", error));
+      try {
+        const deviceSnap = await get(pathRef(id));
+        const parentUid = deviceSnap.child("parentUid").val();
+        if (!parentUid) return;
+        const childRef = ref(db, `parents/${parentUid}/children/${id}`);
+        const childPresenceRef = ref(db, `parents/${parentUid}/children/${id}/presence/online`);
+        if (registeredParentUid !== parentUid) {
+          const childOnlineRef = ref(db, `parents/${parentUid}/children/${id}/online`);
+          await Promise.all([
+            onDisconnect(childPresenceRef).set(false),
+            onDisconnect(childOnlineRef).set(false),
+          ]);
+          onRefs.push(childPresenceRef, childOnlineRef);
+          registeredParentUid = parentUid;
+        }
+        await update(childRef, {
+          online: true,
+          isOnline: true,
+          ts: now,
+          lastHeartbeat: now,
+          lastSeen: new Date(now).toISOString(),
+          presence: { online: true, heartbeatAt: now, lastSeen: now },
+        });
+      } catch (error) {
+        console.error("RTDB parent heartbeat failed:", error);
+      }
     };
-    beat();
-    intervalId = window.setInterval(beat, 20000);
+    void beat();
+    intervalId = window.setInterval(() => void beat(), 20000);
   }).catch((error) => console.error("Firebase authentication failed before heartbeat:", error));
   return () => {
     cancelled = true;
     if (intervalId !== undefined) window.clearInterval(intervalId);
-    if (onRef) set(onRef, false).catch((error) => console.error("RTDB heartbeat cleanup failed:", error));
+    onRefs.forEach((heartbeatRef) =>
+      set(heartbeatRef, false).catch((error) => console.error("RTDB heartbeat cleanup failed:", error))
+    );
   };
 };
 

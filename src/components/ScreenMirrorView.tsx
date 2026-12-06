@@ -72,7 +72,6 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
   const threeSecondTimerRef = useRef<any>(null);
 
   const pairingCode = currentDevice?.pairingCode || '';
-  const deviceId = currentDevice?.deviceId || currentDevice?.childId || pairingCode;
   const modelName = currentDevice?.deviceModelName || currentDevice?.telemetry?.deviceModelName || `Device ${currentDevice?.childId?.slice(0, 8) || 'Child'}`;
 
   // Release the parent view's listeners and WebRTC session without stopping child capture.
@@ -112,8 +111,8 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
 
     cleanupStream();
     const sessionGeneration = streamSessionGenerationRef.current;
-    const code = (device.pairingCode || '').trim();
-    const streamDeviceId = device.deviceId || device.childId || code;
+    const code = (device.deviceId || device.pairingCode || device.childId || '').trim();
+    const streamDeviceId = code;
 
     hasReceivedStreamRef.current = false;
     setIsWaitingForStream(false);
@@ -267,7 +266,12 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
   // Handle Parent toggle for Screen Mirroring (updates RTDB status: 'mirroring' vs 'standby')
   const handleToggleMirroring = useCallback(async (targetState: boolean) => {
     setIsMirroring(targetState);
-    const code = (currentDeviceRef.current?.pairingCode || '').trim();
+    const code = (
+      currentDeviceRef.current?.deviceId ||
+      currentDeviceRef.current?.pairingCode ||
+      currentDeviceRef.current?.childId ||
+      ''
+    ).trim();
     if (code) {
       try {
         if (targetState) {

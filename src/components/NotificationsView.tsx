@@ -54,7 +54,7 @@ export const NotificationsView: React.FC<{
   onSelectDevice: (d: ParentChildDevice) => void;
 }> = ({ devices, selectedDevice, onSelectDevice }) => {
   const currentDevice = selectedDevice || devices[0];
-  const pairingCode = (currentDevice?.pairingCode || currentDevice?.childId?.replace('child_', '') || currentDevice?.deviceId || '').trim().toUpperCase();
+  const pairingCode = (currentDevice?.deviceId || currentDevice?.pairingCode || currentDevice?.childId || '').trim().toUpperCase();
 
   const [liveList, setLiveList] = useState<NotificationItem[] | null>(null);
   const [isListening, setIsListening] = useState(false);

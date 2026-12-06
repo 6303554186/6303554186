@@ -37,10 +37,13 @@ export interface NativeStreamingOptions {
 }
 
 export interface NativeHeartbeatOptions {
+  deviceId: string;
   pairingCode: string;
+  parentUid?: string;
   idToken: string;
   refreshToken: string;
   apiKey: string;
+  databaseURL: string;
 }
 
 export interface NativeSwitchCameraOptions {

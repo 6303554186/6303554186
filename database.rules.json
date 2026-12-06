@@ -13,17 +13,18 @@
         ".read": "auth != null && auth.uid == $uid",
         ".write": "auth != null && auth.uid == $uid",
         "children": {
-          "$childId": {
-            ".read": "auth != null && auth.uid == $uid",
-            ".write": "auth != null && auth.uid == $uid"
+          "$deviceId": {
+            ".read": "auth != null && (auth.uid == $uid || auth.uid == data.child('childUid').val())",
+            ".write": "auth != null && (auth.uid == $uid || auth.uid == data.child('childUid').val() || (!data.exists() && auth.uid == newData.child('childUid').val()))",
+            ".validate": "(!data.child('parentUid').exists() || newData.child('parentUid').val() == data.child('parentUid').val()) && (!data.child('childUid').exists() || newData.child('childUid').val() == data.child('childUid').val())"
           }
         }
       }
     },
     "devices": {
-      "$code": {
-        ".read": "auth != null && (auth.uid == data.child('parentUid').val() || auth.uid == data.child('childUid').val() || !data.exists() || (!data.child('parentUid').exists() && data.child('pairingCode').val() == $code))",
-        ".write": "auth != null && (auth.uid == data.child('parentUid').val() || auth.uid == data.child('childUid').val() || (!data.exists() && auth.uid == newData.child('childUid').val() && newData.child('parentUid').val() == null) || (data.child('parentUid').val() == null && data.child('childUid').val() == null && data.child('pairingCode').val() == $code && auth.uid == newData.child('childUid').val()) || (!data.child('parentUid').exists() && data.child('childUid').exists() && data.child('pairingCode').val() == $code && auth.uid == newData.child('parentUid').val()))",
+      "$deviceId": {
+        ".read": "auth != null && (auth.uid == data.child('parentUid').val() || auth.uid == data.child('childUid').val() || !data.exists() || (!data.child('parentUid').exists() && data.child('pairingCode').val() == $deviceId))",
+        ".write": "auth != null && (auth.uid == data.child('parentUid').val() || auth.uid == data.child('childUid').val() || (!data.exists() && auth.uid == newData.child('childUid').val() && newData.child('parentUid').val() == null) || (data.child('parentUid').val() == null && data.child('childUid').val() == null && data.child('pairingCode').val() == $deviceId && auth.uid == newData.child('childUid').val()) || (!data.child('parentUid').exists() && data.child('childUid').exists() && data.child('pairingCode').val() == $deviceId && auth.uid == newData.child('parentUid').val()) || (!data.exists() && auth.uid == newData.child('parentUid').val() && newData.child('childUid').exists()) || (!data.child('parentUid').exists() && data.child('childUid').exists() && data.child('deviceId').val() == $deviceId && auth.uid == newData.child('parentUid').val()))",
         ".validate": "(!data.child('parentUid').exists() || newData.child('parentUid').val() == data.child('parentUid').val()) && (!data.child('childUid').exists() || newData.child('childUid').val() == data.child('childUid').val())"
       }
     },

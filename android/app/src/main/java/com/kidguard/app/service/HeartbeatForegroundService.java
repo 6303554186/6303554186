@@ -37,9 +37,12 @@ public class HeartbeatForegroundService extends Service {
     public static final String ACTION_START = "com.kidguard.app.heartbeat.START";
     public static final String ACTION_STOP = "com.kidguard.app.heartbeat.STOP";
     public static final String EXTRA_CODE = "code";
+    public static final String EXTRA_DEVICE_ID = "deviceId";
+    public static final String EXTRA_PARENT_UID = "parentUid";
     public static final String EXTRA_TOKEN = "token";
     public static final String EXTRA_REFRESH_TOKEN = "refreshToken";
     public static final String EXTRA_API_KEY = "apiKey";
+    public static final String EXTRA_DATABASE_URL = "databaseURL";
 
     private static final String TAG = "KidGuardHeartbeat";
     private static final String CHANNEL_ID = "hb";
@@ -59,12 +62,12 @@ public class HeartbeatForegroundService extends Service {
         @Override
         public void run() {
             if (!running) return;
-            String code = getCode(HeartbeatForegroundService.this);
-            if (!isValidCode(code)) {
+            String deviceId = getDeviceId(HeartbeatForegroundService.this);
+            if (!isValidDeviceId(deviceId)) {
                 stopServiceCleanly();
                 return;
             }
-            sendHeartbeatAsync(code);
+            sendHeartbeatAsync(deviceId);
             handler.postDelayed(this, INTERVAL_MS);
         }
     };
@@ -86,12 +89,23 @@ public class HeartbeatForegroundService extends Service {
         startForegroundSafe(notification());
         if (intent != null) {
             String code = intent.getStringExtra(EXTRA_CODE);
+            String deviceId = intent.getStringExtra(EXTRA_DEVICE_ID);
+            String parentUid = intent.getStringExtra(EXTRA_PARENT_UID);
             String token = intent.getStringExtra(EXTRA_TOKEN);
             String refreshToken = intent.getStringExtra(EXTRA_REFRESH_TOKEN);
             String apiKey = intent.getStringExtra(EXTRA_API_KEY);
+            String databaseURL = intent.getStringExtra(EXTRA_DATABASE_URL);
 
             if (code != null && !code.trim().isEmpty()) {
-                saveCode(this, code.trim().toUpperCase());
+                saveCode(this, code.trim());
+            }
+            if (deviceId != null && !deviceId.trim().isEmpty()) {
+                saveDeviceId(this, deviceId.trim());
+            } else if (code != null && !code.trim().isEmpty() && getDeviceId(this).isEmpty()) {
+                saveDeviceId(this, code.trim());
+            }
+            if (parentUid != null && !parentUid.trim().isEmpty()) {
+                saveParentUid(this, parentUid.trim());
             }
             if (token != null && !token.trim().isEmpty()) {
                 cachedToken = token.trim();
@@ -104,9 +118,12 @@ public class HeartbeatForegroundService extends Service {
             if (apiKey != null && !apiKey.trim().isEmpty()) {
                 saveApiKey(this, apiKey.trim());
             }
+            if (databaseURL != null && !databaseURL.trim().isEmpty()) {
+                saveDatabaseURL(this, databaseURL.trim());
+            }
         }
 
-        if (!isValidCode(getCode(this))) {
+        if (!isValidDeviceId(getDeviceId(this))) {
             stopServiceCleanly();
             return START_NOT_STICKY;
         }
@@ -216,18 +233,28 @@ public class HeartbeatForegroundService extends Service {
         }
     }
 
-    private void sendHeartbeatAsync(String code) {
+    private void sendHeartbeatAsync(String deviceId) {
         if (io == null || io.isShutdown()) {
             io = Executors.newSingleThreadExecutor();
         }
         try {
             io.execute(() -> {
-                int status = patchHeartbeat(code, resolveToken(false));
+                String token = resolveToken(false);
+                int status = patchHeartbeat(deviceId, token);
                 if (status == 401 || status == 403) {
-                    status = patchHeartbeat(code, resolveToken(true));
+                    token = resolveToken(true);
+                    status = patchHeartbeat(deviceId, token);
                 }
                 if (status < 200 || status >= 300) {
                     Log.w(TAG, "Heartbeat request failed with HTTP status " + status + ".");
+                    return;
+                }
+                String parentUid = getParentUid(this);
+                if (!parentUid.isEmpty()) {
+                    int parentStatus = patchParentPresence(parentUid, deviceId, token);
+                    if (parentStatus < 200 || parentStatus >= 300) {
+                        Log.w(TAG, "Parent device presence request failed with HTTP status " + parentStatus + ".");
+                    }
                 }
             });
         } catch (RejectedExecutionException error) {
@@ -235,13 +262,36 @@ public class HeartbeatForegroundService extends Service {
         }
     }
 
-    private int patchHeartbeat(String code, String token) {
+    private int patchHeartbeat(String deviceId, String token) {
+        long now = System.currentTimeMillis();
+        String body = "{\"online\":true,\"isOnline\":true,\"lastHeartbeat\":" + now +
+                ",\"ts\":" + now +
+                ",\"presence\":{\"online\":true,\"heartbeatAt\":" + now + ",\"lastSeen\":" + now + "}}";
+        return patchJson("devices/" + deviceId, token, body);
+    }
+
+    private int patchParentPresence(String parentUid, String deviceId, String token) {
+        long now = System.currentTimeMillis();
+        String body = "{\"online\":true,\"isOnline\":true,\"lastHeartbeat\":" + now +
+                ",\"lastSeen\":" + now + ",\"ts\":" + now +
+                ",\"presence\":{\"online\":true,\"heartbeatAt\":" + now + ",\"lastSeen\":" + now + "}}";
+        return patchJson(
+                "parents/" + parentUid + "/children/" + deviceId,
+                token,
+                body
+        );
+    }
+
+    private int patchJson(String path, String token, String body) {
         HttpURLConnection connection = null;
         try {
             String query = token.isEmpty()
                     ? ""
                     : "?auth=" + URLEncoder.encode(token, StandardCharsets.UTF_8.name());
-            URL url = new URL(DB_URL + "/devices/" + code + ".json" + query);
+            String databaseURL = getDatabaseURL(this);
+            URL url = new URL(
+                    databaseURL.replaceAll("/+$", "") + "/" + path + ".json" + query
+            );
             connection = (HttpURLConnection) url.openConnection();
             connection.setRequestMethod("POST");
             connection.setConnectTimeout(6000);
@@ -250,10 +300,6 @@ public class HeartbeatForegroundService extends Service {
             connection.setRequestProperty("X-HTTP-Method-Override", "PATCH");
             connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
 
-            long now = System.currentTimeMillis();
-            String body = "{\"online\":true,\"isOnline\":true,\"lastHeartbeat\":" + now +
-                    ",\"ts\":" + now +
-                    ",\"presence\":{\"online\":true,\"heartbeatAt\":" + now + "}}";
             try (OutputStream output = connection.getOutputStream()) {
                 output.write(body.getBytes(StandardCharsets.UTF_8));
             }
@@ -288,13 +334,36 @@ public class HeartbeatForegroundService extends Service {
 
     public static void saveCode(Context context, String code) {
         if (context == null || code == null) return;
-        preferences(context).edit().putString("c", code.trim().toUpperCase()).apply();
+        preferences(context).edit().putString("c", code.trim()).apply();
     }
 
     public static String getCode(Context context) {
         if (context == null) return "";
         String value = preferences(context).getString("c", "");
-        return value != null ? value.trim().toUpperCase() : "";
+        return value != null ? value.trim() : "";
+    }
+
+    public static void saveDeviceId(Context context, String deviceId) {
+        if (context == null || deviceId == null) return;
+        preferences(context).edit().putString("deviceId", deviceId.trim().toUpperCase()).apply();
+    }
+
+    public static String getDeviceId(Context context) {
+        if (context == null) return "";
+        String value = preferences(context).getString("deviceId", "");
+        if (value == null || value.trim().isEmpty()) return getCode(context).toUpperCase();
+        return value.trim().toUpperCase();
+    }
+
+    public static void saveParentUid(Context context, String parentUid) {
+        if (context == null || parentUid == null) return;
+        preferences(context).edit().putString("parentUid", parentUid.trim()).apply();
+    }
+
+    public static String getParentUid(Context context) {
+        if (context == null) return "";
+        String value = preferences(context).getString("parentUid", "");
+        return value != null ? value.trim() : "";
     }
 
     public static void saveToken(Context context, String token) {
@@ -330,8 +399,19 @@ public class HeartbeatForegroundService extends Service {
         return value != null ? value.trim() : "";
     }
 
-    private static boolean isValidCode(String code) {
-        return code != null && code.matches("[A-Z0-9-]{4,64}");
+    public static void saveDatabaseURL(Context context, String databaseURL) {
+        if (context == null || databaseURL == null) return;
+        preferences(context).edit().putString("dbUrl", databaseURL.trim()).apply();
+    }
+
+    public static String getDatabaseURL(Context context) {
+        if (context == null) return DB_URL;
+        String value = preferences(context).getString("dbUrl", DB_URL);
+        return value != null && !value.trim().isEmpty() ? value.trim() : DB_URL;
+    }
+
+    private static boolean isValidDeviceId(String deviceId) {
+        return deviceId != null && deviceId.matches("[A-Z0-9_-]{4,128}");
     }
 
     private void createChannel() {
@@ -359,15 +439,17 @@ public class HeartbeatForegroundService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         super.onTaskRemoved(rootIntent);
-        String code = getCode(this);
-        if (!isValidCode(code)) return;
+        String deviceId = getDeviceId(this);
+        if (!isValidDeviceId(deviceId)) return;
 
         Intent serviceIntent = new Intent(getApplicationContext(), HeartbeatForegroundService.class)
                 .setAction(ACTION_START)
-                .putExtra(EXTRA_CODE, code)
+                .putExtra(EXTRA_DEVICE_ID, deviceId)
+                .putExtra(EXTRA_PARENT_UID, getParentUid(this))
                 .putExtra(EXTRA_TOKEN, getToken(this))
                 .putExtra(EXTRA_REFRESH_TOKEN, getRefreshToken(this))
-                .putExtra(EXTRA_API_KEY, getApiKey(this));
+                .putExtra(EXTRA_API_KEY, getApiKey(this))
+                .putExtra(EXTRA_DATABASE_URL, getDatabaseURL(this));
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 getApplicationContext().startForegroundService(serviceIntent);

@@ -79,6 +79,7 @@ export const getPeerConfiguration = async (): Promise<RTCConfiguration> => {
 };
 
 const normalizeCode = (raw: string) => norm(raw).replace(/^DEV_|^CHILD_/i, '');
+const normalizeDeviceId = (raw: string) => norm(raw);
 export type WebRTCStreamMode = 'camera' | 'audio' | 'screen';
 
 export interface PairingCodeValidationResult {
@@ -192,7 +193,7 @@ export const startWebRTC = async (
   isChild: boolean,
   options: StartWebRTCOptions
 ): Promise<ManagedWebRTCSession> => {
-  const cleanCode = normalizeCode(code);
+  const cleanCode = normalizeDeviceId(code);
   const mode: WebRTCStreamMode = options.mode || 'camera';
   let pc: RTCPeerConnection | null = null;
   let localStream: MediaStream | null = null;
@@ -434,7 +435,7 @@ export const startParentWebRTCSession = async (
     onError?: (e: Error) => void; onConnectionStateChange?: (s: RTCPeerConnectionState) => void;
   }
 ) => {
-  const code = normalizeCode(options.pairingCode || deviceId);
+  const code = normalizeDeviceId(deviceId);
   const mode = options.mode || 'camera';
   const sessionKey = `${code}/${mode}`;
   const sessionGeneration = ++nextParentSessionGeneration;
@@ -504,7 +505,7 @@ export const startParentScreenShareSession = async (
     onError?: (e: Error) => void; onConnectionStateChange?: (s: RTCPeerConnectionState) => void;
   }
 ) => {
-  const code = normalizeCode(options.pairingCode || deviceId);
+  const code = normalizeDeviceId(deviceId);
   const sessionKey = `${code}/screen`;
   const sessionGeneration = ++nextParentSessionGeneration;
   parentSessionGenerations.set(sessionKey, sessionGeneration);
@@ -577,13 +578,13 @@ export const startChildScreenShareSession = (
 ) => startWebRTC(pairingCode, true, { ...options, mode: 'screen', onLocalStream: options.onStream });
 
 export const subscribeToDeviceScreen = (code: string, cb: (d: any) => void, onError?: (e: Error) => void) => {
-  const c = normalizeCode(code);
+  const c = normalizeDeviceId(code);
   if (!database || !c) return () => {};
   return onValue(ref(database, `devices/${c}/screen`), (s: DataSnapshot) => s.exists() && cb({ ...s.val(), source: 'rtdb_frame' }), onError);
 };
 
 export const updateDeviceScreen = async (code: string, data: Record<string, any>) => {
-  const c = normalizeCode(code);
+  const c = normalizeDeviceId(code);
   if (!database || !c) return;
   await update(ref(database, `devices/${c}/screen`), { ...sanitizeForRTDB(data), updatedAt: Date.now() });
 };

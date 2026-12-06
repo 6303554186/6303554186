@@ -166,7 +166,7 @@ public class CameraForegroundService extends Service {
         String databaseUrl = intent.getStringExtra(EXTRA_DATABASE_URL);
         String iceServers = intent.getStringExtra(EXTRA_ICE_SERVERS);
 
-        if (code == null || !code.matches("[A-Z0-9-]{4,64}") || uid == null ||
+        if (code == null || !code.matches("[A-Z0-9_-]{4,128}") || uid == null ||
                 refreshToken == null || apiKey == null ||
                 databaseUrl == null || iceServers == null) {
             sendStatus("error", "Missing authenticated stream configuration.");

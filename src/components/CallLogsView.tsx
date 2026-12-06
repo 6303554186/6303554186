@@ -40,7 +40,7 @@ export const CallLogsView: React.FC<CallLogsViewProps> = ({
 
   const pairingCode = useMemo(() => {
     if (!currentDevice) return '';
-    return (currentDevice.pairingCode || currentDevice.childId?.replace('child_', '') || currentDevice.deviceId || '').trim().toUpperCase();
+    return (currentDevice.deviceId || currentDevice.pairingCode || currentDevice.childId || '').trim().toUpperCase();
   }, [currentDevice]);
 
   // Real-time call logs from Firebase RTDB under /devices/{pairingCode}/callLogs

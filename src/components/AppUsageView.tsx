@@ -90,7 +90,7 @@ export const AppUsageView: React.FC<AppUsageViewProps> = ({
 
   const pairingCode = useMemo(() => {
     if (!currentDevice) return '';
-    return (currentDevice.pairingCode || currentDevice.childId?.replace('child_', '') || currentDevice.deviceId || '').trim().toUpperCase();
+    return (currentDevice.deviceId || currentDevice.pairingCode || currentDevice.childId || '').trim().toUpperCase();
   }, [currentDevice]);
 
   // Real-time app usage state from Firebase RTDB

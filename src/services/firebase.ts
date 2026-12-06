@@ -159,6 +159,7 @@ export const getOrCreateChildPairingCode = async (
 ) => {
   const user = await ensureAuthenticatedUser();
   if (uid !== user.uid) throw new Error("Child UID must match the authenticated user.");
+  const stableDeviceId = norm(deviceId);
 
   // 1. Check if this account already has linked child devices (supports multi-device)
   const childrenSnap = await get(ref(db, `parents/${uid}/children`));
@@ -180,6 +181,7 @@ export const getOrCreateChildPairingCode = async (
       const linkedCode = norm(existingChild.pairingCode);
       await set(ref(db, `user_pairing_codes/${uid}`), linkedCode).catch(() => {});
       await bindChildUid(linkedCode, user.uid);
+      await ensureStableDeviceRecord(linkedCode, stableDeviceId, user.uid, modelName);
       return linkedCode;
     }
   }
@@ -192,6 +194,7 @@ export const getOrCreateChildPairingCode = async (
     const devData = devSnap.val();
     if (devSnap.exists() && devData?.status !== "deleted" && devData?.status !== "unpaired") {
       await bindChildUid(savedCode, user.uid);
+      await ensureStableDeviceRecord(savedCode, stableDeviceId, user.uid, modelName);
       return savedCode;
     }
   }
@@ -210,7 +213,32 @@ export const getOrCreateChildPairingCode = async (
     [`devices/${code}/ts`]: now,
     [`devices/${code}/lastSeen`]: new Date(now).toISOString(),
   });
+  await ensureStableDeviceRecord(code, stableDeviceId, user.uid, modelName);
   return code;
+};
+
+const ensureStableDeviceRecord = async (
+  code: string,
+  deviceId: string,
+  childUid: string,
+  modelName: string
+) => {
+  const [legacySnap, stableSnap] = await Promise.all([
+    get(pathRef(code)),
+    get(pathRef(deviceId)),
+  ]);
+  const now = Date.now();
+  const record = {
+    ...(legacySnap.val() || {}),
+    ...(stableSnap.val() || {}),
+    deviceId,
+    childUid,
+    childId: deviceId,
+    pairingCode: code,
+    deviceModelName: modelName,
+    ts: now,
+  };
+  await update(pathRef(deviceId), record);
 };
 
 export const searchAndVerifyChildDevice = async (code: string): Promise<DeviceVerificationResult> => {
@@ -245,12 +273,23 @@ export const pairChildDevice = async (parentUid: string, code: string, customMod
   const c = norm(code);
   if (!c) throw new Error("Invalid pairing code");
   const existing = (await claimCode(c, parentUid)) || {};
-  const childId = existing.childId || `child_${c}`;
+  const deviceId = norm(existing.deviceId || `dev_${c}`);
+  const childId = deviceId;
   const deviceModelName = customModelName?.trim() || existing.deviceModelName || `Device ${c}`;
   const now = Date.now();
+  const [legacySnap, stableSnap, childSnap] = await Promise.all([
+    get(pathRef(c)),
+    get(pathRef(deviceId)),
+    get(ref(db, `parents/${parentUid}/children/${deviceId}`)),
+  ]);
   const deviceRecord = {
+    ...(legacySnap.val() || {}),
+    ...(stableSnap.val() || {}),
+    ...(childSnap.val() || {}),
     childId,
-    deviceId: existing.deviceId || `dev_${c}`,
+    deviceId,
+    childUid: existing.childUid || stableSnap.val()?.childUid || childSnap.val()?.childUid,
+    parentUid,
     pairingCode: c,
     deviceModelName,
     online: true,
@@ -261,8 +300,11 @@ export const pairChildDevice = async (parentUid: string, code: string, customMod
     timestamp: new Date(now).toISOString(),
   };
   await update(ref(db), {
-    [`parents/${parentUid}/children/${childId}`]: deviceRecord,
+    [`parents/${parentUid}/children/${deviceId}`]: deviceRecord,
+    [`devices/${deviceId}`]: deviceRecord,
     [`devices/${c}/childId`]: childId,
+    [`devices/${c}/deviceId`]: deviceId,
+    [`devices/${c}/parentUid`]: parentUid,
     [`devices/${c}/pairingCode`]: c,
     [`devices/${c}/deviceModelName`]: deviceModelName,
   });
@@ -281,7 +323,14 @@ export const deleteChildDevice = async (
   if (uid !== user.uid) throw new Error("Parent UID must match the authenticated user.");
 
   const removals: Promise<any>[] = [];
-  if (childId) removals.push(remove(ref(db, `parents/${uid}/children/${childId}`)));
+  if (childId) {
+    removals.push(remove(ref(db, `parents/${uid}/children/${childId}`)));
+    if (/^DEV_/.test(norm(childId))) removals.push(remove(pathRef(norm(childId))));
+  }
+  if (/^DEV_/.test(norm(codeOrId))) {
+    removals.push(remove(ref(db, `parents/${uid}/children/${norm(codeOrId)}`)));
+    removals.push(remove(pathRef(norm(codeOrId))));
+  }
   if (c) {
     removals.push(remove(ref(db, `parents/${uid}/children/child_${c}`)));
     removals.push(remove(pathRef(c)));
@@ -328,22 +377,47 @@ export const subscribeToChildDevices = (
   cb: (list: any[]) => void,
   onError?: (err: Error) => void
 ) =>
-  subscribeAfterAuthentication(() => onValue(
-    ref(db, `parents/${parentUid}/children`),
-    (snap) => {
-      const val = snap.val();
-      cb(
-        val
-          ? Object.entries(val).map(([k, v]: [string, any]) => ({
-              childId: k,
-              ...v,
-              isOnline: isDeviceLive(v),
-            }))
-          : []
-      );
-    },
-    onError
-  ));
+  subscribeAfterAuthentication(() => {
+    const migratingKeys = new Set<string>();
+    return onValue(
+      ref(db, `parents/${parentUid}/children`),
+      (snap) => {
+        const val = snap.val();
+        if (!val) {
+          cb([]);
+          return;
+        }
+
+        const entries = Object.entries(val) as [string, any][];
+        entries.forEach(([key, device]) => {
+          const deviceId = norm(device?.deviceId || "");
+          if (!deviceId || key === deviceId || migratingKeys.has(key)) return;
+          migratingKeys.add(key);
+          void get(ref(db, `parents/${parentUid}/children/${deviceId}`)).then((stableSnap) => {
+            const migrated = {
+              ...device,
+              ...(stableSnap.val() || {}),
+              childId: deviceId,
+              deviceId,
+            };
+            return update(ref(db), {
+              [`parents/${parentUid}/children/${deviceId}`]: migrated,
+              [`parents/${parentUid}/children/${key}`]: null,
+            });
+          }).catch((error) => {
+            console.error("Child device record migration failed:", error);
+          }).finally(() => migratingKeys.delete(key));
+        });
+
+        cb(entries.map(([key, device]) => {
+          const deviceId = norm(device?.deviceId || device?.pairingCode || key);
+          const record = { ...device, childId: deviceId, deviceId };
+          return { ...record, isOnline: isDeviceLive(record) };
+        }));
+      },
+      onError
+    );
+  });
 
 export const subscribeToChildDeviceTelemetry = (
   code: string,

@@ -164,23 +164,32 @@ public class NativeScreenCapturePlugin extends Plugin {
     @PluginMethod
     public void startHeartbeatService(PluginCall call) {
         String pairingCode = call.getString("pairingCode");
+        String deviceId = call.getString("deviceId");
         String idToken = call.getString("idToken");
         String refreshToken = call.getString("refreshToken");
         String apiKey = call.getString("apiKey");
-        if (pairingCode == null || pairingCode.trim().isEmpty() ||
+        String databaseURL = call.getString("databaseURL");
+        String targetDeviceId = deviceId == null || deviceId.trim().isEmpty()
+                ? pairingCode
+                : deviceId;
+        if (targetDeviceId == null || targetDeviceId.trim().isEmpty() ||
                 idToken == null || idToken.trim().isEmpty() ||
                 refreshToken == null || refreshToken.trim().isEmpty() ||
-                apiKey == null || apiKey.trim().isEmpty()) {
+                apiKey == null || apiKey.trim().isEmpty() ||
+                databaseURL == null || databaseURL.trim().isEmpty()) {
             call.reject("Authenticated heartbeat configuration is missing.");
             return;
         }
 
         Intent serviceIntent = new Intent(getContext(), HeartbeatForegroundService.class);
         serviceIntent.setAction(HeartbeatForegroundService.ACTION_START);
-        serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_CODE, pairingCode);
+        putStringExtra(call, serviceIntent, HeartbeatForegroundService.EXTRA_CODE, "pairingCode");
+        serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_DEVICE_ID, targetDeviceId.trim());
+        putStringExtra(call, serviceIntent, HeartbeatForegroundService.EXTRA_PARENT_UID, "parentUid");
         serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_TOKEN, idToken);
         serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_REFRESH_TOKEN, refreshToken);
         serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_API_KEY, apiKey);
+        serviceIntent.putExtra(HeartbeatForegroundService.EXTRA_DATABASE_URL, databaseURL);
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 ContextCompat.startForegroundService(getContext(), serviceIntent);

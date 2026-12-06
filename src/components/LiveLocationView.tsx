@@ -51,7 +51,7 @@ export const LiveLocationView: React.FC<LiveLocationViewProps> = ({
   const markerRef = useRef<L.Marker | null>(null);
   const accuracyCircleRef = useRef<L.Circle | null>(null);
 
-  const pairingCode = currentDevice?.pairingCode ? String(currentDevice.pairingCode).trim() : '';
+  const pairingCode = String(currentDevice?.deviceId || currentDevice?.pairingCode || '').trim();
   const modelName =
     currentDevice?.deviceModelName || `Device ${currentDevice?.childId?.slice(0, 8) || ''}`;
 
