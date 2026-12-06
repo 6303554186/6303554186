@@ -448,7 +448,7 @@ export const startParentWebRTCSession = async (
     if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
     active?.cleanup(); active = null;
     if (closed) return;
-    await stopStreamNode(code, mode).catch(() => {});
+    await stopStreamNode(code, mode);
     if (closed) return;
 
     active = await startWebRTC(code, false, {

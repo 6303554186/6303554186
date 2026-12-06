@@ -121,25 +121,28 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
   useEffect(() => {
     let isMounted = true;
     let streamUnsub: (() => void) | null = null;
+    let initialStreamTimer: number | null = null;
     const sessionStartedAt = Date.now();
     isStoppedByParentRef.current = false;
     streamStartedRef.current = false;
+    let mediaReceived = false;
     setStatus(mode === 'audio' ? 'Connecting to child microphone...' : 'Connecting to child camera...');
 
     const scheduleReconnect = (reason: string) => {
       if (!isMounted || isStoppedByParentRef.current) return;
-      if (Date.now() - sessionStartedAt < 12000 && !streamStartedRef.current) return;
       if (reconnectAttemptsRef.current >= 4) {
         setStatus(`Low signal / disconnected (${reason}). Tap Switch Lens or Live Camera to retry.`);
         return;
       }
       reconnectAttemptsRef.current += 1;
-      const delay = Math.min(3000 * reconnectAttemptsRef.current, 10000);
+      const delay =
+        reconnectAttemptsRef.current === 1
+          ? 1000
+          : Math.min(3000 * (reconnectAttemptsRef.current - 1), 10000);
       setStatus(`Reconnecting (${reconnectAttemptsRef.current}/4)...`);
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
-      }
+      if (reconnectTimerRef.current !== null) return;
       reconnectTimerRef.current = window.setTimeout(() => {
+        reconnectTimerRef.current = null;
         if (isMounted && !isStoppedByParentRef.current) {
           teardownSession();
           setRetryTick((t) => t + 1);
@@ -147,7 +150,7 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
       }, delay);
     };
     const isWaitingForInitialStream = () =>
-      Date.now() - sessionStartedAt < 12000 && !streamStartedRef.current;
+      Date.now() - sessionStartedAt < 4000 && !mediaReceived;
     let latestConnectionState: RTCPeerConnectionState = 'new';
     const deferDisconnect = (reason: string) => {
       if (disconnectTimerRef.current !== null) {
@@ -161,6 +164,12 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
         scheduleReconnect(reason);
       }, 3000);
     };
+
+    initialStreamTimer = window.setTimeout(() => {
+      if (isMounted && !isStoppedByParentRef.current && !mediaReceived) {
+        scheduleReconnect('no stream received');
+      }
+    }, 4000);
 
     if (database && targetCode) {
       const channel = mode === 'audio' ? 'audio' : 'stream';
@@ -208,6 +217,11 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
           });
           return;
         }
+        mediaReceived = true;
+        if (initialStreamTimer !== null) {
+          window.clearTimeout(initialStreamTimer);
+          initialStreamTimer = null;
+        }
         streamStartedRef.current = true;
 
         const el = videoRef.current;
@@ -245,7 +259,7 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
                   scheduleReconnect('low signal / stalled');
                 }
               }
-            }, 12000);
+            }, 5000);
           };
           el.onwaiting = () => {
             if (isMounted && !isStoppedByParentRef.current) {
@@ -324,6 +338,10 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
           // ignore
         }
         streamUnsub = null;
+      }
+      if (initialStreamTimer !== null) {
+        window.clearTimeout(initialStreamTimer);
+        initialStreamTimer = null;
       }
       teardownSession();
     };

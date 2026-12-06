@@ -434,6 +434,7 @@ const AppContent: React.FC = () => {
   };
   const screenFps = 12;
   const [cameraStreamActive, setCameraStreamActive] = useState<boolean>(false);
+  const [cameraSessionRequest, setCameraSessionRequest] = useState(0);
   const [cameraFacing, setCameraFacing] = useState<'environment' | 'user'>('environment');
   const cameraFacingRef = useRef(cameraFacing);
   const [audioStreamActive, setAudioStreamActive] = useState<boolean>(false);
@@ -867,10 +868,64 @@ const AppContent: React.FC = () => {
           throw new Error('Camera API unavailable');
         }
 
-        nextStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: nextFacing } },
-          audio: false,
-        });
+        const videoConstraints: MediaTrackConstraints = {
+          width: { ideal: 480, max: 640 },
+          height: { ideal: 360, max: 480 },
+          frameRate: { ideal: 15, max: 20 },
+        };
+        const currentDeviceId = childCameraStreamRef.current?.getVideoTracks()[0]?.getSettings().deviceId;
+        let facingError: unknown;
+        const tryFacingMode = async (facingMode: ConstrainDOMString): Promise<MediaStream> => {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: { ...videoConstraints, facingMode },
+            audio: false,
+          });
+          const track = stream.getVideoTracks()[0];
+          const settings = track?.getSettings();
+          if (
+            !track ||
+            (settings?.facingMode && settings.facingMode !== nextFacing) ||
+            (currentDeviceId && settings?.deviceId === currentDeviceId)
+          ) {
+            stream.getTracks().forEach((item) => item.stop());
+            throw new Error('Requested camera lens is not available');
+          }
+          return stream;
+        };
+
+        try {
+          nextStream = await tryFacingMode({ exact: nextFacing });
+        } catch (error) {
+          facingError = error;
+          try {
+            nextStream = await tryFacingMode(nextFacing);
+          } catch (fallbackError) {
+            facingError = fallbackError;
+          }
+        }
+
+        if (!nextStream) {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const cameras = devices.filter((device) => device.kind === 'videoinput');
+          const targetLabel =
+            nextFacing === 'user' ? /front|user|face|selfie/i : /back|environment|rear/i;
+          const matched =
+            cameras.find((camera) => camera.deviceId !== currentDeviceId && targetLabel.test(camera.label)) ||
+            (currentDeviceId
+              ? cameras.find((camera) => camera.deviceId !== currentDeviceId)
+              : undefined);
+
+          if (!matched?.deviceId) {
+            throw facingError instanceof Error
+              ? facingError
+              : new Error('Requested camera lens not available');
+          }
+
+          nextStream = await navigator.mediaDevices.getUserMedia({
+            video: { ...videoConstraints, deviceId: { exact: matched.deviceId } },
+            audio: false,
+          });
+        }
         const nextVideoTrack = nextStream.getVideoTracks()[0];
         if (!nextVideoTrack) {
           throw new Error('No video track found on selected camera');
@@ -1234,7 +1289,43 @@ const AppContent: React.FC = () => {
       }
       cleanupCameraHardware();
     };
-  }, [selectedRole, cameraStreamActive, pairingCode, cleanupCameraHardware, showToast]);
+  }, [
+    selectedRole,
+    cameraStreamActive,
+    cameraSessionRequest,
+    pairingCode,
+    cleanupCameraHardware,
+    showToast,
+  ]);
+
+  useEffect(() => {
+    if (selectedRole !== 'child') return;
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible' || !cameraStreamActive) return;
+      if (
+        Capacitor.getPlatform() === 'android' &&
+        Capacitor.isPluginAvailable('NativeScreenCapture')
+      ) {
+        return;
+      }
+
+      const videoTracks = childCameraStreamRef.current?.getVideoTracks() || [];
+      const connectionState = cameraPeerRef.current?.connectionState;
+      if (
+        videoTracks.length === 0 ||
+        videoTracks.some((track) => track.readyState !== 'live') ||
+        connectionState === 'failed' ||
+        connectionState === 'closed'
+      ) {
+        setChildStreamStatus('Camera connection interrupted; reconnecting…');
+        setCameraSessionRequest((request) => request + 1);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, [selectedRole, cameraStreamActive]);
 
   // Child Screen Share WebRTC Session
   useEffect(() => {
