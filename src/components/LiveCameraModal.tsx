@@ -163,7 +163,8 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
     };
 
     if (database && targetCode) {
-      const streamRef = ref(database, `devices/${targetCode}/stream`);
+      const channel = mode === 'audio' ? 'audio' : 'stream';
+      const streamRef = ref(database, `devices/${targetCode}/${channel}`);
       streamUnsub = onValue(streamRef, (snap) => {
         if (!isMounted || isStoppedByParentRef.current) return;
         if (!snap.exists()) {
@@ -179,10 +180,12 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
           }
         } else if (data?.status === 'active' || data?.status === 'streaming') {
           streamStartedRef.current = true;
-          reconnectAttemptsRef.current = 0;
           syncVideoToLiveEdge();
+          const switchingLens = isSwitchingLensRef.current;
           setStatus((prev) =>
-            prev.includes('Active') || prev.includes('Switching')
+            switchingLens ||
+            isSwitchingLensRef.current ||
+            /live (camera|audio) active/i.test(prev)
               ? prev
               : 'Child stream ready • Connecting media...'
           );
@@ -206,10 +209,6 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
           return;
         }
         streamStartedRef.current = true;
-        reconnectAttemptsRef.current = 0;
-        clearLensGuardTimer();
-        isSwitchingLensRef.current = false;
-        setIsSwitchingLens(false);
 
         const el = videoRef.current;
         if (el) {
@@ -230,6 +229,7 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
           el.onplaying = () => {
             clearStallTimer();
             clearLensGuardTimer();
+            reconnectAttemptsRef.current = 0;
             isSwitchingLensRef.current = false;
             setIsSwitchingLens(false);
             syncVideoToLiveEdge();
@@ -255,7 +255,6 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
           };
           syncVideoToLiveEdge();
         }
-        setStatus(mode === 'audio' ? 'Live Audio Active' : 'Live Camera Active');
       },
       onStatusChange: (msg) => {
         if (!isMounted || isStoppedByParentRef.current) return;
@@ -353,25 +352,41 @@ export const LiveCameraModal: React.FC<Props> = ({ device, parentUid, onClose })
     const nextFacing: 'front' | 'back' = previousFacing === 'front' ? 'back' : 'front';
     setFacing(nextFacing);
     facingRef.current = nextFacing;
-    reconnectAttemptsRef.current = 0;
     setStatus('Switching camera...');
 
-    lensGuardTimerRef.current = window.setTimeout(() => {
-      if (!isStoppedByParentRef.current) {
-        const el = videoRef.current;
-        const stream = el?.srcObject as MediaStream | null;
-        const activeVideoTrack = stream?.getVideoTracks?.()[0];
-        if (!el || !activeVideoTrack || activeVideoTrack.readyState !== 'live' || el.paused || el.readyState < 2) {
-          setStatus('Camera switch is taking longer • Waiting for video...');
-          teardownSession();
-          setRetryTick((t) => t + 1);
-        } else {
-          setStatus('Live Camera Active');
-        }
+    const recoverFromStalledSwitch = () => {
+      clearLensGuardTimer();
+      reconnectAttemptsRef.current = 0;
+      isSwitchingLensRef.current = false;
+      setIsSwitchingLens(false);
+      setStatus('Camera switch stalled • Reconnecting...');
+      teardownSession();
+      setRetryTick((t) => t + 1);
+    };
+    const checkLensPlayback = (allowMoreTime: boolean) => {
+      if (isStoppedByParentRef.current) return;
+      const el = videoRef.current;
+      const stream = el?.srcObject as MediaStream | null;
+      const activeVideoTrack = stream?.getVideoTracks?.()[0];
+      if (!el || !activeVideoTrack || activeVideoTrack.readyState !== 'live') {
+        recoverFromStalledSwitch();
+        return;
+      }
+      if (!el.paused && el.readyState >= 2) {
+        clearLensGuardTimer();
         isSwitchingLensRef.current = false;
         setIsSwitchingLens(false);
+        setStatus('Live Camera Active');
+        return;
       }
-    }, 5000);
+      if (allowMoreTime) {
+        setStatus('Camera switch is taking longer • Waiting for video...');
+        lensGuardTimerRef.current = window.setTimeout(() => checkLensPlayback(false), 10000);
+        return;
+      }
+      recoverFromStalledSwitch();
+    };
+    lensGuardTimerRef.current = window.setTimeout(() => checkLensPlayback(true), 5000);
 
     try {
       if (peerSessionRef.current) {

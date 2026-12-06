@@ -51,6 +51,7 @@ export type StreamMode = "camera" | "audio" | "screen";
 export const norm = (code: string) => (code || "").trim().toUpperCase();
 export const pathRef = (code: string, sub = "") =>
   ref(db, `devices/${norm(code)}${sub ? `/${sub}` : ""}`);
+const streamChannel = (mode: StreamMode) => mode === "screen" ? "screen" : mode === "audio" ? "audio" : "stream";
 
 const clean = (data: any) =>
   JSON.parse(JSON.stringify(data ?? {}, (_, v) => (typeof v === "number" && !Number.isFinite(v) ? 0 : v)));
@@ -163,11 +164,12 @@ export const ackCmd = async (code: string) => {
 // ---------------- WEBRTC SIGNALING ----------------
 export const startStreamNode = async (code: string, mode: StreamMode) => {
   await ensureAuthenticatedUser();
-  return set(pathRef(code, "stream"), {
+  const now = Date.now();
+  return update(pathRef(code, streamChannel(mode)), {
     mode,
     status: "active",
-    startedAt: Date.now(),
-    updatedAt: Date.now(),
+    startedAt: now,
+    updatedAt: now,
     offer: null,
     answer: null,
     childCandidates: null,
@@ -175,41 +177,44 @@ export const startStreamNode = async (code: string, mode: StreamMode) => {
   });
 };
 
-export const updateStreamStatus = async (code: string, status: "active" | "stopped" | "error") => {
+export const updateStreamStatus = async (code: string, mode: StreamMode, status: "active" | "stopped" | "error") => {
   await ensureAuthenticatedUser();
-  return update(pathRef(code, "stream"), {
+  return update(pathRef(code, streamChannel(mode)), {
     status,
     updatedAt: Date.now(),
   });
 };
 
-export const sendSDP = async (code: string, type: "offer" | "answer", sdp: RTCSessionDescriptionInit) => {
+export const sendSDP = async (code: string, mode: StreamMode, type: "offer" | "answer", sdp: RTCSessionDescriptionInit) => {
   await ensureAuthenticatedUser();
-  return set(pathRef(code, `stream/${type}`), clean({ type: sdp.type, sdp: sdp.sdp }));
+  return set(pathRef(code, `${streamChannel(mode)}/${type}`), clean({ type: sdp.type, sdp: sdp.sdp }));
 };
 
 export const watchSDP = (
   code: string,
+  mode: StreamMode,
   type: "offer" | "answer",
   cb: (sdp: RTCSessionDescriptionInit) => void
 ) =>
-  watchData(code, `stream/${type}`, (val) => {
+  watchData(code, `${streamChannel(mode)}/${type}`, (val) => {
     if (val?.sdp && val?.type) cb(val);
   });
 
 export const addIce = (
   code: string,
+  mode: StreamMode,
   side: "childCandidates" | "parentCandidates",
   candidate: RTCIceCandidateInit
 ) => {
   const c = norm(code);
   if (!c || !candidate) return Promise.resolve();
   const raw = typeof (candidate as any).toJSON === "function" ? (candidate as any).toJSON() : candidate;
-  return ensureAuthenticatedUser().then(() => push(pathRef(c, `stream/${side}`), clean(raw)));
+  return ensureAuthenticatedUser().then(() => push(pathRef(c, `${streamChannel(mode)}/${side}`), clean(raw)));
 };
 
 export const watchIce = (
   code: string,
+  mode: StreamMode,
   side: "childCandidates" | "parentCandidates",
   cb: (candidate: RTCIceCandidateInit) => void
 ) => {
@@ -219,7 +224,7 @@ export const watchIce = (
   let unsubscribe: (() => void) | undefined;
   void ensureAuthenticatedUser().then(() => {
     if (cancelled) return;
-    unsubscribe = onChildAdded(pathRef(c, `stream/${side}`), (snap) => {
+    unsubscribe = onChildAdded(pathRef(c, `${streamChannel(mode)}/${side}`), (snap) => {
       const val = snap.val();
       if (val) cb(val);
     });
@@ -230,7 +235,14 @@ export const watchIce = (
   };
 };
 
-export const stopStreamNode = async (code: string) => {
+export const stopStreamNode = async (code: string, mode: StreamMode = "camera") => {
   await ensureAuthenticatedUser();
-  return remove(pathRef(code, "stream"));
+  return update(pathRef(code, streamChannel(mode)), {
+    status: "stopped",
+    updatedAt: Date.now(),
+    offer: null,
+    answer: null,
+    childCandidates: null,
+    parentCandidates: null,
+  });
 };

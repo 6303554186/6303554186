@@ -13,6 +13,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Looper;
 import android.util.Log;
 import androidx.core.app.NotificationCompat;
 import com.kidguard.app.MainActivity;
@@ -72,7 +73,7 @@ public class CameraForegroundService extends Service {
     private static boolean peerConnectionFactoryInitialized;
 
     private final ExecutorService signalingExecutor = Executors.newSingleThreadExecutor();
-    private final Handler mainHandler = new Handler();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Set<String> receivedCandidates = new HashSet<>();
     private final AtomicLong candidateSequence = new AtomicLong();
     private String code;
@@ -97,7 +98,7 @@ public class CameraForegroundService extends Service {
     private Runnable signalingPoll;
 
     @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
+    public synchronized int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             stopStreaming("stopped");
             return START_NOT_STICKY;
@@ -185,17 +186,17 @@ public class CameraForegroundService extends Service {
     private synchronized void startStreaming(Intent intent) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                if (checkSelfPermission(android.Manifest.permission.CAMERA) !=
-                        android.content.pm.PackageManager.PERMISSION_GRANTED ||
-                    (!"screen".equals(mode) &&
+                if (!"screen".equals(mode) &&
+                    (checkSelfPermission(android.Manifest.permission.CAMERA) !=
+                            android.content.pm.PackageManager.PERMISSION_GRANTED ||
                      checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
-                        android.content.pm.PackageManager.PERMISSION_GRANTED)) {
+                            android.content.pm.PackageManager.PERMISSION_GRANTED)) {
                     throw new IllegalStateException("Camera and microphone permissions are required.");
                 }
             }
+            EglBase sharedEglBase = ensureEglBase();
             initializePeerConnectionFactory();
-            eglBase = EglBase.create();
-            textureHelper = SurfaceTextureHelper.create("KidGuardCapture", eglBase.getEglBaseContext());
+            textureHelper = SurfaceTextureHelper.create("KidGuardCapture", sharedEglBase.getEglBaseContext());
             videoSource = factory.createVideoSource(false);
             capturer = createCapturer(intent);
             if (capturer == null) throw new IllegalStateException("No supported Android media capturer was found.");
@@ -269,6 +270,7 @@ public class CameraForegroundService extends Service {
 
     private synchronized void initializePeerConnectionFactory() {
         if (factory != null) return;
+        EglBase sharedEglBase = ensureEglBase();
         if (!peerConnectionFactoryInitialized) {
             synchronized (CameraForegroundService.class) {
                 if (!peerConnectionFactoryInitialized) {
@@ -280,9 +282,14 @@ public class CameraForegroundService extends Service {
             }
         }
         factory = PeerConnectionFactory.builder()
-                .setVideoEncoderFactory(new DefaultVideoEncoderFactory(eglBase.getEglBaseContext(), true, true))
-                .setVideoDecoderFactory(new DefaultVideoDecoderFactory(eglBase.getEglBaseContext()))
+                .setVideoEncoderFactory(new DefaultVideoEncoderFactory(sharedEglBase.getEglBaseContext(), true, true))
+                .setVideoDecoderFactory(new DefaultVideoDecoderFactory(sharedEglBase.getEglBaseContext()))
                 .createPeerConnectionFactory();
+    }
+
+    private synchronized EglBase ensureEglBase() {
+        if (eglBase == null) eglBase = EglBase.create();
+        return eglBase;
     }
 
     private VideoCapturer createCapturer(Intent intent) {

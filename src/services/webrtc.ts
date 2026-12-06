@@ -12,6 +12,13 @@ let cachedIceServers: { expiresAt: number; servers: RTCIceServer[] } | null = nu
 let iceServersRequest: Promise<RTCIceServer[]> | null = null;
 const parentSessionGenerations = new Map<string, number>();
 let nextParentSessionGeneration = 0;
+let turnFallbackWarningLogged = false;
+
+const warnTurnFallback = (reason: string) => {
+  if (turnFallbackWarningLogged) return;
+  turnFallbackWarningLogged = true;
+  console.warn(`[KidGuard ICE] ${reason} Using STUN-only fallback; TURN relay may be unavailable.`);
+};
 
 export const peerConfiguration: RTCConfiguration = {
   iceServers: [...FALLBACK_ICE_SERVERS],
@@ -28,7 +35,10 @@ export const fetchCombinedIceServers = async (): Promise<RTCIceServer[]> => {
   if (iceServersRequest) return iceServersRequest;
 
   const apiKey = import.meta.env.VITE_METERED_API_KEY as string | undefined;
-  if (!apiKey) return FALLBACK_ICE_SERVERS;
+  if (!apiKey) {
+    warnTurnFallback('VITE_METERED_API_KEY is not configured.');
+    return FALLBACK_ICE_SERVERS;
+  }
 
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 2000);
@@ -47,12 +57,13 @@ export const fetchCombinedIceServers = async (): Promise<RTCIceServer[]> => {
         }
       }
     } catch {
-      // Continue with STUN fallback.
+      warnTurnFallback('TURN credential request failed.');
     } finally {
       window.clearTimeout(timer);
       iceServersRequest = null;
     }
 
+    warnTurnFallback('TURN credentials were not returned.');
     return FALLBACK_ICE_SERVERS;
   })();
   return iceServersRequest;
@@ -260,7 +271,7 @@ export const startWebRTC = async (
 
     peer.onicecandidate = (e) => {
       if (e.candidate && !isSessionInactive()) {
-        addIce(cleanCode, isChild ? 'childCandidates' : 'parentCandidates', e.candidate).catch(() => {});
+        addIce(cleanCode, mode, isChild ? 'childCandidates' : 'parentCandidates', e.candidate).catch(() => {});
       }
     };
 
@@ -345,7 +356,7 @@ export const startWebRTC = async (
     };
 
     unsubs.push(
-      watchIce(cleanCode, isChild ? 'parentCandidates' : 'childCandidates', async (c) => {
+      watchIce(cleanCode, mode, isChild ? 'parentCandidates' : 'childCandidates', async (c) => {
         if (isSessionInactive() || peer.signalingState === 'closed') return;
         if (peer.remoteDescription && !settingRemote) {
           try { await peer.addIceCandidate(new RTCIceCandidate(c)); } catch {}
@@ -382,10 +393,10 @@ export const startWebRTC = async (
         cleanup();
         return { peerConnection: null, cleanup };
       }
-      await sendSDP(cleanCode, 'offer', offer);
+      await sendSDP(cleanCode, mode, 'offer', offer);
 
       unsubs.push(
-        watchSDP(cleanCode, 'answer', async (ans) => {
+        watchSDP(cleanCode, mode, 'answer', async (ans) => {
           if (isSessionInactive() || peer.signalingState === 'closed' || peer.currentRemoteDescription || settingRemote) return;
           settingRemote = true;
           try { await peer.setRemoteDescription(new RTCSessionDescription(ans)); } finally { settingRemote = false; }
@@ -394,7 +405,7 @@ export const startWebRTC = async (
       );
     } else {
       unsubs.push(
-        watchSDP(cleanCode, 'offer', async (offSdp) => {
+        watchSDP(cleanCode, mode, 'offer', async (offSdp) => {
           if (isSessionInactive() || peer.signalingState === 'closed' || peer.currentRemoteDescription || settingRemote) return;
           settingRemote = true;
           try { await peer.setRemoteDescription(new RTCSessionDescription(offSdp)); } catch { return; } finally { settingRemote = false; }
@@ -402,7 +413,7 @@ export const startWebRTC = async (
           if (isSessionInactive()) return;
           await peer.setLocalDescription(ans);
           if (isSessionInactive()) return;
-          await sendSDP(cleanCode, 'answer', ans);
+          await sendSDP(cleanCode, mode, 'answer', ans);
           await flushIce();
         })
       );
@@ -424,9 +435,10 @@ export const startParentWebRTCSession = async (
   }
 ) => {
   const code = normalizeCode(options.pairingCode || deviceId);
-  const sessionGeneration = ++nextParentSessionGeneration;
-  parentSessionGenerations.set(code, sessionGeneration);
   const mode = options.mode || 'camera';
+  const sessionKey = `${code}/${mode}`;
+  const sessionGeneration = ++nextParentSessionGeneration;
+  parentSessionGenerations.set(sessionKey, sessionGeneration);
   let facing = options.cameraFacing || 'back';
   let active: ManagedWebRTCSession | null = null;
   let stopTimer: any = null;
@@ -436,7 +448,7 @@ export const startParentWebRTCSession = async (
     if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
     active?.cleanup(); active = null;
     if (closed) return;
-    await stopStreamNode(code).catch(() => {});
+    await stopStreamNode(code, mode).catch(() => {});
     if (closed) return;
 
     active = await startWebRTC(code, false, {
@@ -474,10 +486,9 @@ export const startParentWebRTCSession = async (
       if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
       active?.cleanup(); active = null;
       stopTimer = setTimeout(() => {
-        if (parentSessionGenerations.get(code) === sessionGeneration) {
-          parentSessionGenerations.delete(code);
-          sendCmd(code, 'stopStream', { parentUid, childId }).catch(() => {});
-          stopStreamNode(code).catch(() => {});
+        if (parentSessionGenerations.get(sessionKey) === sessionGeneration) {
+          parentSessionGenerations.delete(sessionKey);
+          sendCmd(code, mode === 'audio' ? 'stopAudio' : 'stopStream', { parentUid, childId }).catch(() => {});
         }
       }, 0);
     },
@@ -494,8 +505,9 @@ export const startParentScreenShareSession = async (
   }
 ) => {
   const code = normalizeCode(options.pairingCode || deviceId);
+  const sessionKey = `${code}/screen`;
   const sessionGeneration = ++nextParentSessionGeneration;
-  parentSessionGenerations.set(code, sessionGeneration);
+  parentSessionGenerations.set(sessionKey, sessionGeneration);
   let active: ManagedWebRTCSession | null = null;
   let stopTimer: any = null;
   let closed = false;
@@ -504,9 +516,9 @@ export const startParentScreenShareSession = async (
     if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
     active?.cleanup(); active = null;
     const isSessionCancelled = () =>
-      closed || options.isCancelled?.() === true || parentSessionGenerations.get(code) !== sessionGeneration;
+      closed || options.isCancelled?.() === true || parentSessionGenerations.get(sessionKey) !== sessionGeneration;
     if (isSessionCancelled()) return;
-    await stopStreamNode(code).catch(() => {});
+    await stopStreamNode(code, 'screen').catch(() => {});
     if (isSessionCancelled()) return;
 
     const sessionPromise = startWebRTC(code, false, {
@@ -546,10 +558,8 @@ export const startParentScreenShareSession = async (
       if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
       active?.cleanup(); active = null;
       stopTimer = setTimeout(() => {
-        if (parentSessionGenerations.get(code) === sessionGeneration) {
-          parentSessionGenerations.delete(code);
-          sendCmd(code, 'stopScreenShare', { parentUid, childId }).catch(() => {});
-          stopStreamNode(code).catch(() => {});
+        if (parentSessionGenerations.get(sessionKey) === sessionGeneration) {
+          parentSessionGenerations.delete(sessionKey);
         }
       }, 0);
     },

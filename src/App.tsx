@@ -419,6 +419,7 @@ const AppContent: React.FC = () => {
   // Streaming & Hardware Refs
   const [screenMirrorActive, setScreenMirrorActive] = useState<boolean>(false);
   const [screenSessionRequest, setScreenSessionRequest] = useState(0);
+  const screenCaptureDesiredRef = useRef(false);
   const screenStreamRef = useRef<MediaStream | null>(null);
   const stopCachedScreenStream = () => {
     const stream = screenStreamRef.current;
@@ -992,24 +993,20 @@ const AppContent: React.FC = () => {
       if (!cmd) return;
 
       if (cmd === 'startScreenShare') {
-        stopNativeCameraService();
-        cameraStartRequestedRef.current = false;
-        setCameraStreamActive(false);
-        setAudioStreamActive(false);
+        screenCaptureDesiredRef.current = true;
         setChildScreenStatus('');
         setScreenSessionRequest((request) => request + 1);
         setScreenMirrorActive(true);
         showToast('Parent started Screen Mirroring');
       } else if (cmd === 'stopScreenShare') {
+        screenCaptureDesiredRef.current = false;
         setScreenMirrorActive(false);
         stopNativeScreenCapture();
+        stopCachedScreenStream();
         setChildScreenStatus('');
-        await stopStreamNode(pairingCode).catch(() => {});
+        await stopStreamNode(pairingCode, 'screen').catch(() => {});
         showToast('Screen Mirroring stopped');
       } else if (cmd === 'startCamera' || cmd === 'startStream') {
-        stopNativeScreenCapture();
-        setAudioStreamActive(false);
-        setScreenMirrorActive(false);
         const requestedFacing =
           val.cameraFacing === 'front' || val.cameraFacing === 'user'
             ? 'user'
@@ -1033,21 +1030,14 @@ const AppContent: React.FC = () => {
         cameraStartRequestedRef.current = false;
         stopNativeCameraService();
         setCameraStreamActive(false);
-        setAudioStreamActive(false);
-        setScreenMirrorActive(false);
-        await stopStreamNode(pairingCode).catch(() => {});
+        await stopStreamNode(pairingCode, 'camera').catch(() => {});
         showToast('Live stream stopped');
       } else if (cmd === 'startAudio') {
-        cameraStartRequestedRef.current = false;
-        stopNativeCameraService();
-        stopNativeScreenCapture();
-        setCameraStreamActive(false);
-        setScreenMirrorActive(false);
         setAudioStreamActive(true);
         showToast('Parent started Live Audio stream');
       } else if (cmd === 'stopAudio') {
         setAudioStreamActive(false);
-        await stopStreamNode(pairingCode).catch(() => {});
+        await stopStreamNode(pairingCode, 'audio').catch(() => {});
         showToast('Live Audio stream stopped');
       } else if (cmd === 'switchCamera') {
         const requestedFacing: 'environment' | 'user' | undefined =
@@ -1272,12 +1262,15 @@ const AppContent: React.FC = () => {
             } else if (event.status === 'task_removed') {
               setChildScreenStatus('App removed from Recents; screen sharing service remains active');
             } else if (event.status === 'stopped') {
+              screenCaptureDesiredRef.current = false;
               setChildScreenStatus('Screen sharing stopped');
               setScreenMirrorActive(false);
             } else if (event.status === 'denied') {
+              screenCaptureDesiredRef.current = false;
               setChildScreenStatus('Screen sharing permission denied');
               setScreenMirrorActive(false);
             } else if (event.status === 'error') {
+              screenCaptureDesiredRef.current = false;
               const message = event.message || 'Screen sharing failed';
               setChildScreenStatus(`Error: ${message}`);
               showToast(`Screen Error: ${message}`);
@@ -1297,9 +1290,10 @@ const AppContent: React.FC = () => {
             ...credentials,
             pairingCode,
           });
-          if (!active && result.started) {
+          if (!screenCaptureDesiredRef.current && result.started) {
             await NativeScreenCapture.stopCapture();
           } else if (active && !result.started) {
+            screenCaptureDesiredRef.current = false;
             setChildScreenStatus('Screen sharing permission denied');
             setScreenMirrorActive(false);
           } else if (active && result.status === 'started') {
@@ -1308,6 +1302,7 @@ const AppContent: React.FC = () => {
         } catch (error) {
           if (!active) return;
           const message = error instanceof Error ? error.message : 'Failed to start screen sharing';
+          screenCaptureDesiredRef.current = false;
           setChildScreenStatus(`Error: ${message}`);
           showToast(`Screen Error: ${message}`);
           setScreenMirrorActive(false);
@@ -1483,6 +1478,7 @@ const AppContent: React.FC = () => {
   const handleSignOut = async () => {
     cleanupAudioWebRTC();
     stopNativeCameraService();
+    screenCaptureDesiredRef.current = false;
     stopNativeScreenCapture();
     cleanupCameraHardware();
     stopCachedScreenStream();
@@ -1507,6 +1503,7 @@ const AppContent: React.FC = () => {
   const handleSwitchRole = () => {
     cleanupAudioWebRTC();
     stopNativeCameraService();
+    screenCaptureDesiredRef.current = false;
     stopNativeScreenCapture();
     cleanupCameraHardware();
     stopCachedScreenStream();
@@ -1521,12 +1518,16 @@ const AppContent: React.FC = () => {
   const handleToggleScreenMirror = () => {
     if (!pairingCode) return;
     const next = !screenMirrorActive;
-    if (!next) stopNativeScreenCapture();
+    screenCaptureDesiredRef.current = next;
+    if (!next) {
+      stopNativeScreenCapture();
+      stopCachedScreenStream();
+    }
     setScreenMirrorActive(next);
     showToast(next ? 'Screen Mirroring started' : 'Screen Mirroring stopped');
     if (database) {
       update(ref(database, `devices/${pairingCode}/screen`), {
-        status: next ? 'streaming' : 'standby',
+        status: next ? 'streaming' : 'stopped',
         isSharing: next,
         fps: screenFps,
         updatedAt: Date.now(),

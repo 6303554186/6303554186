@@ -18,6 +18,7 @@ import {
   Clock
 } from 'lucide-react';
 import { ParentChildDevice } from '../types';
+import { sendCmd } from '../services/firebase';
 import { 
   subscribeToDeviceScreen, 
   startParentScreenShareSession, 
@@ -74,7 +75,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
   const deviceId = currentDevice?.deviceId || currentDevice?.childId || pairingCode;
   const modelName = currentDevice?.deviceModelName || currentDevice?.telemetry?.deviceModelName || `Device ${currentDevice?.childId?.slice(0, 8) || 'Child'}`;
 
-  // Stop all active streams and listeners
+  // Release the parent view's listeners and WebRTC session without stopping child capture.
   const cleanupStream = useCallback(() => {
     streamSessionGenerationRef.current += 1;
     webrtcStreamActiveRef.current = false;
@@ -277,8 +278,9 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
             commandId: `cmd_${Date.now()}`,
           });
         } else {
+          await sendCmd(code, 'stopScreenShare', { parentUid, childId: currentDeviceRef.current?.childId });
           await updateDeviceScreen(code, {
-            status: 'standby',
+            status: 'stopped',
             isSharing: false,
             command: 'stopScreenShare',
             commandId: `cmd_${Date.now()}`,
@@ -291,7 +293,7 @@ export const ScreenMirrorView: React.FC<ScreenMirrorViewProps> = ({
     if (targetState) {
       setStatusMessage('Requesting screen mirror feed from child device…');
     }
-  }, []);
+  }, [parentUid]);
 
   // Snapshot Capture handler
   const handleTakeSnapshot = useCallback(() => {
