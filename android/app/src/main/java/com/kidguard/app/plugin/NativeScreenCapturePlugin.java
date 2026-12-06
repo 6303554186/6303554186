@@ -49,6 +49,10 @@ public class NativeScreenCapturePlugin extends Plugin {
                         event.put("status", intent.getStringExtra(CameraForegroundService.EXTRA_STATUS));
                         String message = intent.getStringExtra("message");
                         if (message != null) event.put("message", message);
+                        String commandId = intent.getStringExtra("commandId");
+                        if (commandId != null) event.put("commandId", commandId);
+                        String cameraFacing = intent.getStringExtra(CameraForegroundService.EXTRA_CAMERA_FACING);
+                        if (cameraFacing != null) event.put("cameraFacing", cameraFacing);
                         notifyListeners("cameraStatus", event);
                         return;
                     }
@@ -158,11 +162,21 @@ public class NativeScreenCapturePlugin extends Plugin {
 
     @PluginMethod
     public void switchCamera(PluginCall call) {
+        String cameraFacing = call.getString("cameraFacing");
+        if (!"front".equals(cameraFacing) && !"back".equals(cameraFacing)) {
+            call.reject("A valid camera facing is required.");
+            return;
+        }
         Intent serviceIntent = new Intent(getContext(), CameraForegroundService.class);
         serviceIntent.setAction(CameraForegroundService.ACTION_SWITCH_CAMERA);
-        putStringExtra(call, serviceIntent, CameraForegroundService.EXTRA_CAMERA_FACING, "cameraFacing");
-        getContext().startService(serviceIntent);
-        call.resolve();
+        serviceIntent.putExtra(CameraForegroundService.EXTRA_CAMERA_FACING, cameraFacing);
+        putStringExtra(call, serviceIntent, "commandId", "commandId");
+        try {
+            getContext().startService(serviceIntent);
+            call.resolve();
+        } catch (RuntimeException error) {
+            call.reject("Unable to request a native camera switch: " + error.getMessage(), error);
+        }
     }
 
     @PluginMethod

@@ -858,7 +858,9 @@ const AppContent: React.FC = () => {
           Capacitor.isPluginAvailable('NativeScreenCapture') &&
           !cameraVideoSenderRef.current
         ) {
-          await NativeScreenCapture.switchCamera(nextFacing === 'user' ? 'front' : 'back');
+          await NativeScreenCapture.switchCamera({
+            cameraFacing: nextFacing === 'user' ? 'front' : 'back',
+          });
           cameraFacingRef.current = nextFacing;
           setCameraFacing(nextFacing);
           setChildStreamStatus('Native camera switched');
@@ -1101,7 +1103,18 @@ const AppContent: React.FC = () => {
             : val.cameraFacing === 'back' || val.cameraFacing === 'environment'
             ? 'environment'
             : undefined;
-        if (cameraVideoSenderRef.current) {
+        const isNativeCameraActive =
+          Capacitor.getPlatform() === 'android' &&
+          Capacitor.isPluginAvailable('NativeScreenCapture') &&
+          cameraStartRequestedRef.current;
+        if (isNativeCameraActive) {
+          const nextFacing = requestedFacing ||
+            (cameraFacingRef.current === 'user' ? 'environment' : 'user');
+          await NativeScreenCapture.switchCamera({
+            cameraFacing: nextFacing === 'user' ? 'front' : 'back',
+            commandId: String(val.commandId || val.id || ''),
+          });
+        } else if (cameraVideoSenderRef.current) {
           void handleSwitchCameraFast(requestedFacing);
         } else if (requestedFacing) {
           cameraFacingRef.current = requestedFacing;
@@ -1194,6 +1207,15 @@ const AppContent: React.FC = () => {
           if (event.status === 'stop_requested' || event.status === 'stopped') {
             setCameraStreamActive(false);
             setChildStreamStatus('Camera stream stopped');
+          } else if (event.status === 'camera_switched' && event.cameraFacing) {
+            const facing = event.cameraFacing === 'front' ? 'user' : 'environment';
+            cameraFacingRef.current = facing;
+            setCameraFacing(facing);
+            setChildStreamStatus('Native camera switched');
+          } else if (event.status === 'camera_switch_error') {
+            const message = event.message || 'Unable to switch camera.';
+            setChildStreamStatus(message);
+            showToast(message);
           } else if (event.status === 'task_removed') {
             setChildStreamStatus('App removed from Recents; native stream service remains active');
           } else if (event.status === 'connected') {

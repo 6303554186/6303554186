@@ -22,6 +22,8 @@ export interface NativeScreenCaptureFrame {
 export interface NativeCameraServiceStatus {
   status: string;
   message?: string;
+  commandId?: string;
+  cameraFacing?: string;
 }
 
 export interface NativeStreamingOptions {
@@ -34,12 +36,17 @@ export interface NativeStreamingOptions {
   cameraFacing?: string;
 }
 
+export interface NativeSwitchCameraOptions {
+  cameraFacing: 'front' | 'back';
+  commandId?: string;
+}
+
 interface NativeScreenCapturePlugin {
   requestCameraNotificationPermission(): Promise<{ granted: boolean }>;
   requestStreamingPermissions(): Promise<{ granted: boolean }>;
   startCameraService(options: NativeStreamingOptions): Promise<void>;
   stopCameraService(): Promise<void>;
-  switchCamera(cameraFacing: string): Promise<void>;
+  switchCamera(options: NativeSwitchCameraOptions): Promise<void>;
   startCapture(options: NativeStreamingOptions): Promise<{ started: boolean; status: string }>;
   stopCapture(): Promise<void>;
   addListener(

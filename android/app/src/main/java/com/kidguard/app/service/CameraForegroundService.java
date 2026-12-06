@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.media.projection.MediaProjection;
 import android.os.Build;
@@ -15,11 +16,20 @@ import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
+import android.util.Base64;
 import androidx.core.app.NotificationCompat;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
 import com.kidguard.app.MainActivity;
 import com.kidguard.app.R;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 import org.webrtc.AudioSource;
 import org.webrtc.AudioTrack;
 import org.webrtc.Camera2Enumerator;
@@ -70,6 +80,9 @@ public class CameraForegroundService extends Service {
     private static final String CHANNEL_ID = "active_stream";
     private static final int NOTIFICATION_ID = 4103;
     private static final long SIGNAL_POLL_MS = 1200;
+    private static final String RESTART_PREFS = "native_camera_service";
+    private static final String RESTART_CONFIG_KEY = "encrypted_config";
+    private static final String RESTART_KEY_ALIAS = "native_camera_service_config";
     private static boolean peerConnectionFactoryInitialized;
 
     private final ExecutorService signalingExecutor = Executors.newSingleThreadExecutor();
@@ -80,10 +93,10 @@ public class CameraForegroundService extends Service {
     private String mode;
     private String cameraFacing;
     private String uid;
+    private volatile String lastCommandId = "";
     private volatile boolean stopped;
     private volatile boolean starting;
     private volatile boolean remoteDescriptionSet;
-    private String lastCommandId = "";
     private FirebaseRtdbRestClient database;
     private PeerConnectionFactory factory;
     private volatile PeerConnection peerConnection;
@@ -99,19 +112,45 @@ public class CameraForegroundService extends Service {
 
     @Override
     public synchronized int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent == null) {
+            try {
+                intent = restoreCameraConfiguration();
+            } catch (Exception error) {
+                Log.e(TAG, "Unable to restore the encrypted camera configuration.", error);
+                clearRestartConfiguration();
+                sendStatus("error", "The saved camera stream configuration could not be restored.");
+                stopSelf(startId);
+                return START_NOT_STICKY;
+            }
+            if (intent == null) {
+                stopSelf(startId);
+                return START_NOT_STICKY;
+            }
+        }
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             stopStreaming("stopped");
             return START_NOT_STICKY;
         }
         if (intent != null && ACTION_SWITCH_CAMERA.equals(intent.getAction())) {
             String requestedFacing = intent.getStringExtra(EXTRA_CAMERA_FACING);
-            signalingExecutor.execute(() -> switchCamera(requestedFacing));
-            return START_NOT_STICKY;
+            String commandId = intent.getStringExtra("commandId");
+            if (stopped || (!starting && !(capturer instanceof CameraVideoCapturer))) {
+                sendCameraSwitchStatus("camera_switch_error", "Camera stream is not active.", commandId, null);
+                if (!starting && peerConnection == null) stopSelf(startId);
+                return START_NOT_STICKY;
+            }
+            signalingExecutor.execute(() -> switchCamera(requestedFacing, commandId));
+            return !stopped && "camera".equals(mode) ? START_STICKY : START_NOT_STICKY;
         }
         if (intent == null || !ACTION_START.equals(intent.getAction())) return START_NOT_STICKY;
         if (!stopped && (starting || peerConnection != null)) {
+            String requestedFacing = intent.getStringExtra(EXTRA_CAMERA_FACING);
+            if ("camera".equals(mode) && requestedFacing != null &&
+                    !requestedFacing.equals(cameraFacing)) {
+                signalingExecutor.execute(() -> switchCamera(requestedFacing, null));
+            }
             sendStatus(starting ? "starting" : "started", null);
-            return START_NOT_STICKY;
+            return "camera".equals(mode) ? START_STICKY : START_NOT_STICKY;
         }
 
         stopped = false;
@@ -131,11 +170,25 @@ public class CameraForegroundService extends Service {
                 refreshToken == null || apiKey == null ||
                 databaseUrl == null || iceServers == null) {
             sendStatus("error", "Missing authenticated stream configuration.");
+            clearRestartConfiguration();
             stopSelf(startId);
             return START_NOT_STICKY;
         }
+        if ("camera".equals(mode)) {
+            try {
+                persistCameraConfiguration(intent);
+            } catch (Exception error) {
+                Log.e(TAG, "Unable to persist the encrypted camera configuration.", error);
+                sendStatus("error", "Unable to securely save the camera stream configuration.");
+                stopSelf(startId);
+                return START_NOT_STICKY;
+            }
+        } else {
+            clearRestartConfiguration();
+        }
         if (!"screen".equals(mode) && !"camera".equals(mode)) {
             sendStatus("error", "Unsupported native stream mode.");
+            clearRestartConfiguration();
             stopSelf(startId);
             return START_NOT_STICKY;
         }
@@ -160,6 +213,7 @@ public class CameraForegroundService extends Service {
         } catch (RuntimeException error) {
             Log.e(TAG, "Unable to start the visible streaming service.", error);
             sendStatus("error", "Unable to start the foreground notification.");
+            clearRestartConfiguration();
             stopSelf(startId);
             return START_NOT_STICKY;
         }
@@ -168,12 +222,88 @@ public class CameraForegroundService extends Service {
             database = new FirebaseRtdbRestClient(apiKey, databaseUrl, refreshToken, uid);
         } catch (IllegalArgumentException error) {
             sendStatus("error", error.getMessage());
+            clearRestartConfiguration();
             stopSelf(startId);
             return START_NOT_STICKY;
         }
         starting = true;
-        signalingExecutor.execute(() -> startStreaming(intent));
-        return START_NOT_STICKY;
+        Intent startIntent = intent;
+        signalingExecutor.execute(() -> startStreaming(startIntent));
+        return "camera".equals(mode) ? START_STICKY : START_NOT_STICKY;
+    }
+
+    private void persistCameraConfiguration(Intent intent) throws Exception {
+        JSONObject config = new JSONObject();
+        config.put(EXTRA_CODE, intent.getStringExtra(EXTRA_CODE));
+        config.put(EXTRA_UID, intent.getStringExtra(EXTRA_UID));
+        config.put(EXTRA_API_KEY, intent.getStringExtra(EXTRA_API_KEY));
+        config.put(EXTRA_DATABASE_URL, intent.getStringExtra(EXTRA_DATABASE_URL));
+        config.put(EXTRA_REFRESH_TOKEN, intent.getStringExtra(EXTRA_REFRESH_TOKEN));
+        config.put(EXTRA_ICE_SERVERS, intent.getStringExtra(EXTRA_ICE_SERVERS));
+        config.put(EXTRA_CAMERA_FACING, intent.getStringExtra(EXTRA_CAMERA_FACING));
+        config.put(EXTRA_MODE, "camera");
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateRestartKey());
+        byte[] ciphertext = cipher.doFinal(config.toString().getBytes(StandardCharsets.UTF_8));
+        byte[] iv = cipher.getIV();
+        byte[] encrypted = new byte[iv.length + ciphertext.length];
+        System.arraycopy(iv, 0, encrypted, 0, iv.length);
+        System.arraycopy(ciphertext, 0, encrypted, iv.length, ciphertext.length);
+        boolean saved = getSharedPreferences(RESTART_PREFS, MODE_PRIVATE)
+                .edit()
+                .putString(RESTART_CONFIG_KEY, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                .commit();
+        if (!saved) throw new IllegalStateException("Encrypted camera configuration could not be saved.");
+    }
+
+    private Intent restoreCameraConfiguration() throws Exception {
+        SharedPreferences preferences = getSharedPreferences(RESTART_PREFS, MODE_PRIVATE);
+        String encoded = preferences.getString(RESTART_CONFIG_KEY, null);
+        if (encoded == null) return null;
+        byte[] encrypted = Base64.decode(encoded, Base64.NO_WRAP);
+        int ivLength = 12;
+        if (encrypted.length <= ivLength) throw new IllegalArgumentException("Invalid encrypted configuration.");
+        byte[] iv = new byte[ivLength];
+        byte[] ciphertext = new byte[encrypted.length - ivLength];
+        System.arraycopy(encrypted, 0, iv, 0, ivLength);
+        System.arraycopy(encrypted, ivLength, ciphertext, 0, ciphertext.length);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateRestartKey(), new GCMParameterSpec(128, iv));
+        JSONObject config = new JSONObject(new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8));
+        Intent restored = new Intent(this, CameraForegroundService.class);
+        restored.setAction(ACTION_START);
+        restored.putExtra(EXTRA_CODE, config.getString(EXTRA_CODE));
+        restored.putExtra(EXTRA_UID, config.getString(EXTRA_UID));
+        restored.putExtra(EXTRA_API_KEY, config.getString(EXTRA_API_KEY));
+        restored.putExtra(EXTRA_DATABASE_URL, config.getString(EXTRA_DATABASE_URL));
+        restored.putExtra(EXTRA_REFRESH_TOKEN, config.getString(EXTRA_REFRESH_TOKEN));
+        restored.putExtra(EXTRA_ICE_SERVERS, config.getString(EXTRA_ICE_SERVERS));
+        restored.putExtra(EXTRA_CAMERA_FACING, config.optString(EXTRA_CAMERA_FACING, "back"));
+        restored.putExtra(EXTRA_MODE, "camera");
+        return restored;
+    }
+
+    private SecretKey getOrCreateRestartKey() throws Exception {
+        KeyStore keyStore = KeyStore.getInstance("AndroidKeyStore");
+        keyStore.load(null);
+        java.security.Key existingKey = keyStore.getKey(RESTART_KEY_ALIAS, null);
+        if (existingKey instanceof SecretKey) return (SecretKey) existingKey;
+        KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        generator.init(new KeyGenParameterSpec.Builder(
+                RESTART_KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setRandomizedEncryptionRequired(true)
+                .build());
+        return generator.generateKey();
+    }
+
+    private void clearRestartConfiguration() {
+        getSharedPreferences(RESTART_PREFS, MODE_PRIVATE)
+                .edit()
+                .remove(RESTART_CONFIG_KEY)
+                .apply();
     }
 
     private Intent getResultData(Intent intent) {
@@ -431,7 +561,9 @@ public class CameraForegroundService extends Service {
                 boolean unacknowledged = !command.optBoolean("acknowledged", true) ||
                         !command.optBoolean("ack", true);
                 if (!commandId.isEmpty() && !commandId.equals(lastCommandId) && unacknowledged) {
-                    lastCommandId = commandId;
+                    if (!"switchCamera".equalsIgnoreCase(name)) {
+                        lastCommandId = commandId;
+                    }
                     JSONObject ack = new JSONObject();
                     ack.put("acknowledged", true);
                     ack.put("ack", true);
@@ -442,7 +574,7 @@ public class CameraForegroundService extends Service {
                         return;
                     }
                     if ("switchCamera".equalsIgnoreCase(name)) {
-                        switchCamera(command.optString("cameraFacing", cameraFacing));
+                        switchCamera(command.optString("cameraFacing", cameraFacing), commandId);
                     }
                     if ("startStream".equalsIgnoreCase(name) || "startCamera".equalsIgnoreCase(name)) {
                         restartOfferIfDisconnected();
@@ -483,23 +615,65 @@ public class CameraForegroundService extends Service {
         }, constraints);
     }
 
-    private void switchCamera(String requestedFacing) {
-        if (!(capturer instanceof CameraVideoCapturer) || stopped) return;
+    private void switchCamera(String requestedFacing, String commandId) {
+        if (commandId != null && !commandId.isEmpty()) {
+            if (commandId.equals(lastCommandId)) return;
+            lastCommandId = commandId;
+        }
+        if (!(capturer instanceof CameraVideoCapturer) || stopped) {
+            sendCameraSwitchStatus("camera_switch_error", "Camera stream is not active.", commandId, null);
+            return;
+        }
         boolean useFront = "front".equals(requestedFacing) || "user".equals(requestedFacing);
         String normalized = useFront ? "front" : "back";
-        if (normalized.equals(cameraFacing)) return;
+        if (normalized.equals(cameraFacing)) {
+            sendCameraSwitchStatus("camera_switched", null, commandId, normalized);
+            return;
+        }
+        String cameraName = findFacingCamera(useFront);
+        if (cameraName == null) {
+            sendCameraSwitchStatus("camera_switch_error", "Requested camera lens is unavailable.", commandId, null);
+            return;
+        }
         try {
             ((CameraVideoCapturer) capturer).switchCamera(new CameraVideoCapturer.CameraSwitchHandler() {
                 @Override public void onCameraSwitchDone(boolean isFrontCamera) {
                     cameraFacing = isFrontCamera ? "front" : "back";
+                    signalingExecutor.execute(() -> {
+                        try {
+                            if (database != null && code != null) {
+                                JSONObject update = new JSONObject();
+                                update.put("cameraFacing", cameraFacing);
+                                update.put("cameraSwitchedAt", System.currentTimeMillis());
+                                database.patch("devices/" + code + "/stream", update);
+                            }
+                        } catch (Exception error) {
+                            Log.e(TAG, "Unable to publish the active camera facing.", error);
+                        }
+                    });
+                    sendCameraSwitchStatus("camera_switched", null, commandId, cameraFacing);
                 }
                 @Override public void onCameraSwitchError(String errorDescription) {
-                    sendStatus("error", "Unable to switch camera: " + errorDescription);
+                    sendCameraSwitchStatus(
+                            "camera_switch_error",
+                            "Unable to switch camera: " + errorDescription,
+                            commandId,
+                            null);
                 }
-            }, normalized.equals("front") ? findFacingCamera(true) : findFacingCamera(false));
+            }, cameraName);
         } catch (Exception error) {
-            sendStatus("error", "Unable to switch camera.");
+            sendCameraSwitchStatus("camera_switch_error", "Unable to switch camera.", commandId, null);
         }
+    }
+
+    private void sendCameraSwitchStatus(String status, String message, String commandId, String facing) {
+        Intent event = new Intent(ACTION_EVENT);
+        event.setPackage(getPackageName());
+        event.putExtra(EXTRA_STATUS, status);
+        if (message != null) event.putExtra("message", message);
+        if (commandId != null) event.putExtra("commandId", commandId);
+        if (facing != null) event.putExtra(EXTRA_CAMERA_FACING, facing);
+        sendBroadcast(event);
     }
 
     private String findFacingCamera(boolean front) {
@@ -523,6 +697,7 @@ public class CameraForegroundService extends Service {
         if (stopped) return;
         stopped = true;
         starting = false;
+        clearRestartConfiguration();
         if (signalingPoll != null) mainHandler.removeCallbacks(signalingPoll);
         try {
             if (database != null && code != null && mode != null) {
