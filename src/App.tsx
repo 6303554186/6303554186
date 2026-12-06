@@ -1265,6 +1265,10 @@ const AppContent: React.FC = () => {
             if (!active) return;
             if (event.status === 'started') {
               setChildScreenStatus('Screen sharing is active');
+            } else if (event.status === 'reconnecting') {
+              setChildScreenStatus(event.message || 'Screen sync unavailable; retrying…');
+            } else if (event.status === 'reconnected') {
+              setChildScreenStatus('Screen sharing is active');
             } else if (event.status === 'task_removed') {
               setChildScreenStatus('App removed from Recents; screen sharing service remains active');
             } else if (event.status === 'stopped') {
@@ -1298,6 +1302,8 @@ const AppContent: React.FC = () => {
           } else if (active && !result.started) {
             setChildScreenStatus('Screen sharing permission denied');
             setScreenMirrorActive(false);
+          } else if (active && result.status === 'started') {
+            setChildScreenStatus('Screen sharing is active');
           }
         } catch (error) {
           if (!active) return;

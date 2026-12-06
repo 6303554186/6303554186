@@ -17,6 +17,8 @@ final class FirebaseRtdbRestClient {
     private static final String TAG = "KidGuardNativeRTDB";
     private static final String TRUSTED_DATABASE_URL =
             "https://kidguard-3b499-default-rtdb.asia-southeast1.firebasedatabase.app";
+    private static final int MAX_ATTEMPTS = 3;
+    private static final long INITIAL_RETRY_DELAY_MS = 500;
     private final String apiKey;
     private final String databaseUrl;
     private final String expectedUid;
@@ -60,34 +62,65 @@ final class FirebaseRtdbRestClient {
     }
 
     private String request(String method, String path, String body) throws IOException {
-        String token = getIdToken();
         String cleanPath = path.replaceAll("^/+", "");
-        URL url = new URL(databaseUrl + "/" + cleanPath + ".json?auth=" + encode(token));
-        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
-        connection.setRequestMethod(method);
-        connection.setConnectTimeout(8000);
-        connection.setReadTimeout(8000);
-        connection.setRequestProperty("Accept", "application/json");
-        if (body != null) {
-            connection.setDoOutput(true);
-            connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            try (BufferedWriter writer = new BufferedWriter(
-                    new OutputStreamWriter(connection.getOutputStream(), StandardCharsets.UTF_8))) {
-                writer.write(body);
+        boolean refreshedAfterUnauthorized = false;
+        for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+            String token = getIdToken();
+            try {
+                URL url = new URL(databaseUrl + "/" + cleanPath + ".json?auth=" + encode(token));
+                return executeRequest(method, url, body);
+            } catch (HttpStatusException error) {
+                if (error.statusCode == 401 && !refreshedAfterUnauthorized) {
+                    idToken = null;
+                    idTokenExpiresAt = 0;
+                    refreshedAfterUnauthorized = true;
+                } else if (isRetryable(error.statusCode) && attempt < MAX_ATTEMPTS - 1) {
+                    waitBeforeRetry(attempt);
+                } else {
+                    Log.e(TAG, "Realtime Database request failed with HTTP " + error.statusCode + ".");
+                    throw error;
+                }
+            } catch (IOException error) {
+                if (attempt == MAX_ATTEMPTS - 1) throw error;
+                waitBeforeRetry(attempt);
             }
         }
+        throw new IOException("Realtime Database request failed after retries.");
+    }
 
-        int status = connection.getResponseCode();
-        InputStream input = status >= 200 && status < 300
-                ? connection.getInputStream()
-                : connection.getErrorStream();
-        String response = readFully(input);
-        connection.disconnect();
-        if (status < 200 || status >= 300) {
-            Log.e(TAG, "Realtime Database request failed with HTTP " + status + ".");
-            throw new IOException("Realtime Database request failed with HTTP " + status + ".");
+    private String executeRequest(String method, URL url, String body) throws IOException {
+        return executeRequest(method, url, body, "application/json; charset=utf-8");
+    }
+
+    private String executeRequest(String method, URL url, String body, String contentType)
+            throws IOException {
+        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+        try {
+            connection.setRequestMethod(method);
+            connection.setConnectTimeout(8000);
+            connection.setReadTimeout(8000);
+            connection.setRequestProperty("Accept", "application/json");
+            if (body != null) {
+                connection.setDoOutput(true);
+                connection.setRequestProperty("Content-Type", contentType);
+                try (BufferedWriter writer = new BufferedWriter(
+                        new OutputStreamWriter(connection.getOutputStream(), StandardCharsets.UTF_8))) {
+                    writer.write(body);
+                }
+            }
+
+            int status = connection.getResponseCode();
+            InputStream input = status >= 200 && status < 300
+                    ? connection.getInputStream()
+                    : connection.getErrorStream();
+            String response = readFully(input);
+            if (status < 200 || status >= 300) {
+                throw new HttpStatusException(status);
+            }
+            return response;
+        } finally {
+            connection.disconnect();
         }
-        return response;
     }
 
     private String getIdToken() throws IOException {
@@ -95,29 +128,31 @@ final class FirebaseRtdbRestClient {
             return idToken;
         }
 
-        URL url = new URL("https://securetoken.googleapis.com/v1/token?key=" + encode(apiKey));
-        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
-        connection.setRequestMethod("POST");
-        connection.setConnectTimeout(8000);
-        connection.setReadTimeout(8000);
-        connection.setDoOutput(true);
-        connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
         String body = "grant_type=refresh_token&refresh_token=" + encode(refreshToken);
-        try (BufferedWriter writer = new BufferedWriter(
-                new OutputStreamWriter(connection.getOutputStream(), StandardCharsets.UTF_8))) {
-            writer.write(body);
+        String response = null;
+        URL url = new URL("https://securetoken.googleapis.com/v1/token?key=" + encode(apiKey));
+        for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+            try {
+                response = executeRequest(
+                        "POST",
+                        url,
+                        body,
+                        "application/x-www-form-urlencoded"
+                );
+                break;
+            } catch (HttpStatusException error) {
+                if (isRetryable(error.statusCode) && attempt < MAX_ATTEMPTS - 1) {
+                    waitBeforeRetry(attempt);
+                } else {
+                    Log.e(TAG, "Firebase token refresh failed with HTTP " + error.statusCode + ".");
+                    throw error;
+                }
+            } catch (IOException error) {
+                if (attempt == MAX_ATTEMPTS - 1) throw error;
+                waitBeforeRetry(attempt);
+            }
         }
-
-        int status = connection.getResponseCode();
-        InputStream input = status >= 200 && status < 300
-                ? connection.getInputStream()
-                : connection.getErrorStream();
-        String response = readFully(input);
-        connection.disconnect();
-        if (status < 200 || status >= 300) {
-            Log.e(TAG, "Firebase token refresh failed with HTTP " + status + ".");
-            throw new IOException("Firebase token refresh failed with HTTP " + status + ".");
-        }
+        if (response == null) throw new IOException("Firebase token refresh failed after retries.");
 
         try {
             JSONObject tokens = new JSONObject(response);
@@ -131,6 +166,33 @@ final class FirebaseRtdbRestClient {
             return idToken;
         } catch (Exception error) {
             throw new IOException("Firebase token refresh returned an invalid response.", error);
+        }
+    }
+
+    private static boolean isRetryable(int statusCode) {
+        return statusCode == 408 || statusCode == 429 || statusCode >= 500;
+    }
+
+    static boolean isTransientFailure(IOException error) {
+        return !(error instanceof HttpStatusException) ||
+                isRetryable(((HttpStatusException) error).statusCode);
+    }
+
+    private static void waitBeforeRetry(int attempt) throws IOException {
+        try {
+            Thread.sleep(INITIAL_RETRY_DELAY_MS << attempt);
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Realtime Database retry was interrupted.", error);
+        }
+    }
+
+    private static final class HttpStatusException extends IOException {
+        final int statusCode;
+
+        HttpStatusException(int statusCode) {
+            super("Firebase request failed with HTTP " + statusCode + ".");
+            this.statusCode = statusCode;
         }
     }
 

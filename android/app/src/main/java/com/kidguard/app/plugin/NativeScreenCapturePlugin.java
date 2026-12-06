@@ -167,12 +167,24 @@ public class NativeScreenCapturePlugin extends Plugin {
 
     @PluginMethod
     public void startCapture(PluginCall call) {
-        if (call.getString("pairingCode") == null ||
+        String pairingCode = call.getString("pairingCode");
+        if (pairingCode == null ||
                 call.getString("uid") == null ||
                 call.getString("apiKey") == null ||
                 call.getString("databaseURL") == null ||
                 call.getString("refreshToken") == null) {
             call.reject("Authenticated screen-stream configuration is missing.");
+            return;
+        }
+        if (MediaProjectionForegroundService.isCaptureActive()) {
+            if (!MediaProjectionForegroundService.isCaptureActiveFor(pairingCode)) {
+                call.reject("A screen capture is already active for another device.");
+                return;
+            }
+            JSObject started = new JSObject();
+            started.put("started", true);
+            started.put("status", "started");
+            call.resolve(started);
             return;
         }
         MediaProjectionManager manager =

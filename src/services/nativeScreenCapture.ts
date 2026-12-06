@@ -2,7 +2,15 @@ import { registerPlugin } from '@capacitor/core';
 import type { PluginListenerHandle } from '@capacitor/core';
 
 export interface NativeScreenCaptureStatus {
-  status: string;
+  status:
+    | 'starting'
+    | 'started'
+    | 'reconnecting'
+    | 'reconnected'
+    | 'stopped'
+    | 'task_removed'
+    | 'denied'
+    | 'error';
   message?: string;
 }
 

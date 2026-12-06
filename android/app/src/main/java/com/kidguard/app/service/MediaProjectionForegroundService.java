@@ -28,6 +28,7 @@ import android.content.pm.ServiceInfo;
 import com.kidguard.app.MainActivity;
 import com.kidguard.app.R;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -52,8 +53,11 @@ public class MediaProjectionForegroundService extends Service {
     private static final int NOTIFICATION_ID = 4102;
     private static final long FRAME_INTERVAL_MS = 1000;
     private static final int MAX_FRAME_WIDTH = 480;
+    private static volatile boolean captureActive;
+    private static volatile String activePairingCode;
     private final ExecutorService rtdbExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean frameWritePending = new AtomicBoolean();
+    private final AtomicBoolean databaseReconnectPending = new AtomicBoolean();
 
     private MediaProjection mediaProjection;
     private MediaProjection.Callback projectionCallback;
@@ -66,6 +70,14 @@ public class MediaProjectionForegroundService extends Service {
     private String pairingCode;
     private FirebaseRtdbRestClient database;
 
+    public static boolean isCaptureActive() {
+        return captureActive;
+    }
+
+    public static boolean isCaptureActiveFor(String pairingCode) {
+        return pairingCode != null && captureActive && pairingCode.equals(activePairingCode);
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null || ACTION_STOP.equals(intent.getAction())) {
@@ -75,6 +87,8 @@ public class MediaProjectionForegroundService extends Service {
         }
         if (!ACTION_START.equals(intent.getAction())) return START_NOT_STICKY;
         if (mediaProjection != null) return START_NOT_STICKY;
+        stopping = false;
+        databaseReconnectPending.set(false);
 
         pairingCode = intent.getStringExtra(CameraForegroundService.EXTRA_CODE);
         String uid = intent.getStringExtra(CameraForegroundService.EXTRA_UID);
@@ -114,6 +128,8 @@ public class MediaProjectionForegroundService extends Service {
                 stopCapture(false);
                 return START_NOT_STICKY;
             }
+            activePairingCode = pairingCode;
+            captureActive = true;
             startCapture();
         } catch (RuntimeException error) {
             Log.e(TAG, "Unable to initialize screen sharing.", error);
@@ -254,8 +270,20 @@ public class MediaProjectionForegroundService extends Service {
                     payload.put("source", "native_media_projection");
                     payload.put("updatedAt", timestamp);
                     client.patch("devices/" + code + "/screen", payload);
+                    if (!stopping && databaseReconnectPending.compareAndSet(true, false)) {
+                        sendStatus("reconnected", null);
+                    }
+                } catch (IOException error) {
+                    if (!FirebaseRtdbRestClient.isTransientFailure(error)) {
+                        Log.e(TAG, "Screen frame sync failed with a non-retryable response.", error);
+                        reportError("Screen frames could not be synchronized: " + error.getMessage());
+                        stopCapture(true);
+                    } else if (!stopping && databaseReconnectPending.compareAndSet(false, true)) {
+                        Log.w(TAG, "Screen frame sync failed; the next frame will retry.", error);
+                        sendStatus("reconnecting", "Screen sync is temporarily unavailable; retrying.");
+                    }
                 } catch (Exception error) {
-                    Log.e(TAG, "Failed to publish a captured screen frame to RTDB.", error);
+                    Log.e(TAG, "Failed to prepare a captured screen frame for RTDB.", error);
                     reportError("Screen frames could not be synchronized.");
                     stopCapture(true);
                 } finally {
@@ -271,6 +299,8 @@ public class MediaProjectionForegroundService extends Service {
     private void stopCapture(boolean stopProjection) {
         if (stopping) return;
         stopping = true;
+        captureActive = false;
+        activePairingCode = null;
         if (database != null && pairingCode != null) {
             try {
                 JSONObject payload = new JSONObject();
@@ -317,7 +347,6 @@ public class MediaProjectionForegroundService extends Service {
         }
         stopForeground(true);
         stopSelf();
-        stopping = false;
     }
 
     private void reportError(String message) {
@@ -376,6 +405,8 @@ public class MediaProjectionForegroundService extends Service {
 
     @Override
     public void onDestroy() {
+        captureActive = false;
+        activePairingCode = null;
         if (mediaProjection != null || imageReader != null) {
             sendStatus("stopped", null);
             stopCapture(true);
