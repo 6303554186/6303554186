@@ -1103,11 +1103,10 @@ const AppContent: React.FC = () => {
             : val.cameraFacing === 'back' || val.cameraFacing === 'environment'
             ? 'environment'
             : undefined;
-        const isNativeCameraActive =
+        const useNativeCamera =
           Capacitor.getPlatform() === 'android' &&
-          Capacitor.isPluginAvailable('NativeScreenCapture') &&
-          cameraStartRequestedRef.current;
-        if (isNativeCameraActive) {
+          Capacitor.isPluginAvailable('NativeScreenCapture');
+        if (useNativeCamera) {
           const nextFacing = requestedFacing ||
             (cameraFacingRef.current === 'user' ? 'environment' : 'user');
           await NativeScreenCapture.switchCamera({
