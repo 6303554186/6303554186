@@ -1070,18 +1070,17 @@ const AppContent: React.FC = () => {
             : val.cameraFacing === 'back' || val.cameraFacing === 'environment'
             ? 'environment'
             : undefined;
-        if (cameraStartRequestedRef.current || cameraPeerRef.current) {
-          if (requestedFacing && requestedFacing !== cameraFacingRef.current && cameraVideoSenderRef.current) {
-            void handleSwitchCameraFast(requestedFacing);
-          }
-        } else {
+        if (requestedFacing && requestedFacing !== cameraFacingRef.current) {
+          cameraFacingRef.current = requestedFacing;
+          setCameraFacing(requestedFacing);
+        }
+        if (!cameraStreamActive) {
           cameraStartRequestedRef.current = true;
-          if (requestedFacing && requestedFacing !== cameraFacingRef.current) {
-            cameraFacingRef.current = requestedFacing;
-            setCameraFacing(requestedFacing);
-          }
           setCameraStreamActive(true);
+          setCameraSessionRequest((request) => request + 1);
           showToast('Parent started Remote Camera stream');
+        } else if (requestedFacing && cameraVideoSenderRef.current) {
+          void handleSwitchCameraFast(requestedFacing);
         }
       } else if (cmd === 'stopStream') {
         cameraStartRequestedRef.current = false;
@@ -1154,7 +1153,7 @@ const AppContent: React.FC = () => {
     });
 
     return () => unsubscribe();
-  }, [pairingCode, selectedRole, handleSwitchCameraFast, showToast]);
+  }, [pairingCode, selectedRole, cameraStreamActive, handleSwitchCameraFast, showToast]);
 
   // Hardware Battery API
   useEffect(() => {
